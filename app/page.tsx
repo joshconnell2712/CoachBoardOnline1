@@ -2213,51 +2213,6 @@ function makeCoachBoardFieldExport(source: HTMLDivElement): CoachBoardFieldExpor
   return { field, width, height };
 }
 
-// Uses SVG foreignObject to rasterize the board in Chromium browsers without
-// requiring another npm dependency. The print action below uses the original
-// vector/HTML elements rather than relying on this rasterization step.
-async function coachBoardFieldAsPng(source: HTMLDivElement): Promise<Blob> {
-  const { field, width, height } = makeCoachBoardFieldExport(source);
-  const container = document.createElement("div");
-  container.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
-  container.appendChild(field);
-
-  const serialized = new XMLSerializer().serializeToString(container);
-  const markup =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
-    `<foreignObject width="100%" height="100%">${serialized}</foreignObject></svg>`;
-  const svgUrl = URL.createObjectURL(
-    new Blob([markup], { type: "image/svg+xml;charset=utf-8" }),
-  );
-
-  try {
-    const image = new Image();
-    await new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error("Unable to rasterize the whiteboard."));
-      image.src = svgUrl;
-    });
-
-    // Maintain crisp players and route lines, while staying under canvas limits.
-    const scale = Math.max(1, Math.min(2, 8192 / Math.max(width, height)));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(width * scale);
-    canvas.height = Math.round(height * scale);
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Canvas is not available in this browser.");
-    context.scale(scale, scale);
-    context.drawImage(image, 0, 0, width, height);
-
-    const png = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob(resolve, "image/png");
-    });
-    if (!png) throw new Error("Unable to create the PNG image.");
-    return png;
-  } finally {
-    URL.revokeObjectURL(svgUrl);
-  }
-}
-
 // Downloads the whiteboard itself as a single-page, landscape Letter PDF.
 // No play-name box, notes panel, headings or editable form fields are added.
 // The original field proportions are preserved, with narrow print margins.
@@ -2349,42 +2304,53 @@ function makeCoachBoardLandscapePdf(
 }
 
 async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
-  const png = await coachBoardFieldAsPng(source);
-  const imageUrl = URL.createObjectURL(png);
-  try {
-    const image = new Image();
-    await new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error('Unable to render whiteboard image for PDF.'));
-      image.src = imageUrl;
-    });
-
-    // Up to 2400px on the long side keeps the exported board crisp on paper.
-    const scale = Math.min(1, 2400 / Math.max(image.naturalWidth, image.naturalHeight));
-    const width = Math.max(1, Math.round(image.naturalWidth * scale));
-    const height = Math.max(1, Math.round(image.naturalHeight * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d');
-    if (!context) throw new Error('Canvas is unavailable for PDF export.');
-    context.fillStyle = '#ffffff';
-    context.fillRect(0, 0, width, height);
-    context.drawImage(image, 0, 0, width, height);
-    const jpeg = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob(resolve, 'image/jpeg', 0.94);
-    });
-    if (!jpeg || jpeg.type !== 'image/jpeg') {
-      throw new Error('This browser could not encode the whiteboard as JPEG.');
-    }
-    return makeCoachBoardLandscapePdf(
-      new Uint8Array(await jpeg.arrayBuffer()),
-      width,
-      height,
-    );
-  } finally {
-    URL.revokeObjectURL(imageUrl);
+  // html2canvas paints the real board into a canvas instead of loading an SVG
+  // <foreignObject> as an Image. Chromium can reject foreignObject images when
+  // nested SVGs/styles are present, which previously broke PDF export.
+  // Install once in the CoachBoard project: npm install html2canvas
+  const { default: html2canvas } = await import("html2canvas");
+  const bounds = source.getBoundingClientRect();
+  const fieldWidth = Math.max(1, Math.ceil(bounds.width));
+  const fieldHeight = Math.max(1, Math.ceil(bounds.height));
+  if (bounds.width < 20 || bounds.height < 20) {
+    throw new Error("Whiteboard is not ready to export. Open the field and retry.");
   }
+
+  // Approximately 2400 pixels on the long side is sharp enough for Letter
+  // printing without creating an excessively large PDF or browser canvas.
+  const scale = Math.min(2, Math.max(1, 2400 / Math.max(fieldWidth, fieldHeight)));
+  const canvas = await html2canvas(source, {
+    backgroundColor: "#ffffff",
+    scale,
+    useCORS: true,
+    allowTaint: false,
+    logging: false,
+    ignoreElements: (element) =>
+      element.getAttribute("data-coachboard-export-exclude") === "true",
+    onclone: (clonedDocument) => {
+      // Remove interactive tooltips, dragging hints and game-plan controls.
+      clonedDocument
+        .querySelectorAll('[data-coachboard-export-exclude="true"]')
+        .forEach((element) => element.remove());
+    },
+  });
+
+  if (canvas.width < 20 || canvas.height < 20) {
+    throw new Error("Whiteboard capture was empty. Retry after it finishes rendering.");
+  }
+
+  const jpeg = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob(resolve, "image/jpeg", 0.94);
+  });
+  if (!jpeg || jpeg.type !== "image/jpeg") {
+    throw new Error("Your browser could not convert the whiteboard image to PDF.");
+  }
+
+  return makeCoachBoardLandscapePdf(
+    new Uint8Array(await jpeg.arrayBuffer()),
+    canvas.width,
+    canvas.height,
+  );
 }
 
 type RoomCoach = {
@@ -2687,6 +2653,8 @@ function CoachBoardWebApp() {
   const [fieldBlackWhiteMode, setFieldBlackWhiteMode] = useState(false);
   const [ballSpot, setBallSpot] = useState<BallSpot>("middle");
   const fieldRef = useRef<HTMLDivElement | null>(null);
+  const [exportingWhiteboardPdf, setExportingWhiteboardPdf] = useState(false);
+  const whiteboardPdfInProgressRef = useRef(false);
     // Export only the actual field (players, routes, labels, drawings and zones).
     // Neither operation changes saved plays, formations, or whiteboard state.
     function printWhiteboard() {
@@ -2742,24 +2710,31 @@ function CoachBoardWebApp() {
 
     async function downloadWhiteboardPdf() {
       const source = fieldRef.current;
-      if (!source) return;
+      if (!source || whiteboardPdfInProgressRef.current) return;
+      whiteboardPdfInProgressRef.current = true;
+      setExportingWhiteboardPdf(true);
 
       try {
         const pdf = await coachBoardFieldAsLandscapePdf(source);
         const url = URL.createObjectURL(pdf);
-        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-        const link = document.createElement('a');
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        const link = document.createElement("a");
         link.href = url;
         link.download = `CoachBoard-${coachFocus}-${stamp}.pdf`;
         document.body.appendChild(link);
         link.click();
         link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+        window.setTimeout(() => URL.revokeObjectURL(url), 15000);
       } catch (error) {
-        console.error('Unable to download the CoachBoard whiteboard PDF:', error);
+        console.error("Unable to download the CoachBoard whiteboard PDF:", error);
+        const detail = error instanceof Error ? error.message : "Unknown browser error";
         window.alert(
-          'Could not create the PDF. Try Print Whiteboard and select Save as PDF.',
+          `PDF download failed: ${detail}\n\n` +
+          "You can still use Print Whiteboard and choose Save as PDF.",
         );
+      } finally {
+        whiteboardPdfInProgressRef.current = false;
+        setExportingWhiteboardPdf(false);
       }
     }
 
@@ -14265,9 +14240,10 @@ function CoachBoardWebApp() {
                     type="button"
                     style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 12 }}
                     onClick={() => { void downloadWhiteboardPdf(); }}
+                    disabled={exportingWhiteboardPdf}
                     title="Download only the current whiteboard as a landscape PDF"
                   >
-                    Download PDF
+                    {exportingWhiteboardPdf ? "Creating PDF..." : "Download PDF"}
                   </button>
                 </div>
               </details>
@@ -14368,9 +14344,10 @@ function CoachBoardWebApp() {
                       type="button"
                       style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 11, whiteSpace: "nowrap" }}
                       onClick={() => { void downloadWhiteboardPdf(); }}
+                      disabled={exportingWhiteboardPdf}
                       title="Download only the whiteboard as a landscape PDF"
                     >
-                      PDF
+                      {exportingWhiteboardPdf ? "Exporting..." : "PDF"}
                     </button>
                     <button
                       style={{
