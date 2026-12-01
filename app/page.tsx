@@ -2171,6 +2171,93 @@ function SmallButton({
   );
 }
 
+
+// Whiteboard-only print/export utilities. These operate on a DOM copy, not on
+// React state or stored formations, so exporting never changes the live board.
+type CoachBoardFieldExport = {
+  field: HTMLDivElement;
+  width: number;
+  height: number;
+};
+
+function makeCoachBoardFieldExport(source: HTMLDivElement): CoachBoardFieldExport {
+  const bounds = source.getBoundingClientRect();
+  const width = Math.max(1, Math.round(bounds.width));
+  const height = Math.max(1, Math.round(bounds.height));
+  const field = source.cloneNode(true) as HTMLDivElement;
+  const sourceStyle = window.getComputedStyle(source);
+
+  // Fullscreen, selected-tool hints, and in-field game-plan controls should not
+  // show up on a printed play diagram.
+  field.querySelectorAll('[data-coachboard-export-exclude="true"]').forEach((node) => node.remove());
+
+  field.style.position = "relative";
+  field.style.width = `${width}px`;
+  field.style.height = `${height}px`;
+  field.style.minWidth = `${width}px`;
+  field.style.minHeight = `${height}px`;
+  field.style.maxWidth = "none";
+  field.style.maxHeight = "none";
+  field.style.aspectRatio = "auto";
+  field.style.margin = "0";
+  field.style.borderRadius = "0";
+  field.style.boxShadow = "none";
+  field.style.overflow = "hidden";
+  field.style.transform = "none";
+  field.style.fontFamily = sourceStyle.fontFamily;
+  field.style.fontSize = sourceStyle.fontSize;
+  field.style.fontWeight = sourceStyle.fontWeight;
+  field.style.lineHeight = sourceStyle.lineHeight;
+  field.style.color = sourceStyle.color;
+
+  return { field, width, height };
+}
+
+// Uses SVG foreignObject to rasterize the board in Chromium browsers without
+// requiring another npm dependency. The print action below uses the original
+// vector/HTML elements rather than relying on this rasterization step.
+async function coachBoardFieldAsPng(source: HTMLDivElement): Promise<Blob> {
+  const { field, width, height } = makeCoachBoardFieldExport(source);
+  const container = document.createElement("div");
+  container.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+  container.appendChild(field);
+
+  const serialized = new XMLSerializer().serializeToString(container);
+  const markup =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<foreignObject width="100%" height="100%">${serialized}</foreignObject></svg>`;
+  const svgUrl = URL.createObjectURL(
+    new Blob([markup], { type: "image/svg+xml;charset=utf-8" }),
+  );
+
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("Unable to rasterize the whiteboard."));
+      image.src = svgUrl;
+    });
+
+    // Maintain crisp players and route lines, while staying under canvas limits.
+    const scale = Math.max(1, Math.min(2, 8192 / Math.max(width, height)));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas is not available in this browser.");
+    context.scale(scale, scale);
+    context.drawImage(image, 0, 0, width, height);
+
+    const png = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(resolve, "image/png");
+    });
+    if (!png) throw new Error("Unable to create the PNG image.");
+    return png;
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
 type RoomCoach = {
   userId: string;
   name: string;
@@ -2471,6 +2558,82 @@ function CoachBoardWebApp() {
   const [fieldBlackWhiteMode, setFieldBlackWhiteMode] = useState(false);
   const [ballSpot, setBallSpot] = useState<BallSpot>("middle");
   const fieldRef = useRef<HTMLDivElement | null>(null);
+    // Export only the actual field (players, routes, labels, drawings and zones).
+    // Neither operation changes saved plays, formations, or whiteboard state.
+    function printWhiteboard() {
+      const source = fieldRef.current;
+      if (!source) return;
+
+      // Open synchronously in the click handler so popup blockers do not prevent printing.
+      const printWindow = window.open("", "_blank", "width=1000,height=1100");
+      if (!printWindow) {
+        window.alert("Allow pop-ups for CoachBoard to print your whiteboard.");
+        return;
+      }
+
+      try {
+        const { field, width, height } = makeCoachBoardFieldExport(source);
+        const scale = Math.min(768 / width, 1008 / height);
+        const scaledWidth = width * scale;
+        const scaledHeight = height * scale;
+        const body = field.outerHTML;
+
+        printWindow.document.open();
+        printWindow.document.write(`<!doctype html>
+  <html lang="en"><head><meta charset="utf-8" />
+  <title>CoachBoard - Print Whiteboard</title>
+  <style>
+    @page { size: letter portrait; margin: 0.25in; }
+    html, body { margin: 0; padding: 0; background: white; }
+    #print-page { width: 8in; height: 10.5in; display: flex;
+      align-items: center; justify-content: center; overflow: hidden; }
+    #print-frame { width: ${scaledWidth}px; height: ${scaledHeight}px;
+      overflow: hidden; position: relative; flex: none; }
+    #print-frame > div { transform-origin: 0 0 !important;
+      transform: scale(${scale}) !important; }
+    @media screen { body { display: flex; justify-content: center; } }
+  </style></head><body><div id="print-page"><div id="print-frame">${body}</div></div></body></html>`);
+        printWindow.document.close();
+
+        const openPrintDialog = () => {
+          printWindow.focus();
+          printWindow.print();
+        };
+        if (printWindow.document.readyState === "complete") {
+          window.setTimeout(openPrintDialog, 100);
+        } else {
+          printWindow.addEventListener("load", openPrintDialog, { once: true });
+        }
+      } catch (error) {
+        console.error("Unable to print the CoachBoard whiteboard:", error);
+        printWindow.close();
+        window.alert("Could not prepare the whiteboard for printing.");
+      }
+    }
+
+    async function downloadWhiteboardPng() {
+      const source = fieldRef.current;
+      if (!source) return;
+
+      try {
+        const png = await coachBoardFieldAsPng(source);
+        const pngUrl = URL.createObjectURL(png);
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        const link = document.createElement("a");
+        link.href = pngUrl;
+        link.download = `CoachBoard-${coachFocus}-${stamp}.png`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(pngUrl), 5000);
+      } catch (error) {
+        console.error("Unable to download the CoachBoard whiteboard:", error);
+        window.alert(
+          "This browser couldn't create the PNG. Try Print Whiteboard and choose Save as PDF instead.",
+        );
+      }
+    }
+
 
   // Offense/Defense use the same editable board. Special Teams has a separate
   // formation, so remember the normal board before loading a kicking unit.
@@ -13925,6 +14088,61 @@ function CoachBoardWebApp() {
               border: fieldFullscreen ? "none" : cardStyle.border,
             }}
           >
+            {/* Print/export controls sit outside fieldRef so they are never captured. */}
+            {!fieldFullscreen && (
+              <details
+                style={{
+                  position: "absolute",
+                  top: 18,
+                  left: 18,
+                  zIndex: 6500,
+                  maxWidth: "calc(100% - 170px)",
+                }}
+              >
+                <summary
+                  style={{
+                    ...buttonBase,
+                    background: "#090b10",
+                    color: "#ffffff",
+                    padding: "8px 12px",
+                    listStyle: "none",
+                    whiteSpace: "nowrap",
+                    fontSize: 13,
+                  }}
+                >
+                  Print / Export ▾
+                </summary>
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 7,
+                    padding: 9,
+                    marginTop: 6,
+                    borderRadius: 12,
+                    background: "#090b10",
+                    border: "1px solid rgba(255,255,255,.18)",
+                    boxShadow: "0 12px 30px rgba(0,0,0,.4)",
+                    minWidth: 165,
+                  }}
+                >
+                  <button
+                    type="button"
+                    style={{ ...buttonBase, background: "#166534", color: "white", fontSize: 12 }}
+                    onClick={printWhiteboard}
+                  >
+                    Print Whiteboard
+                  </button>
+                  <button
+                    type="button"
+                    style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 12 }}
+                    onClick={() => { void downloadWhiteboardPng(); }}
+                  >
+                    Download PNG
+                  </button>
+                </div>
+              </details>
+            )}
             <button
               style={{
                 ...buttonBase,
@@ -14009,6 +14227,22 @@ function CoachBoardWebApp() {
                     onPointerMove={(e) => e.stopPropagation()}
                     onPointerUp={(e) => e.stopPropagation()}
                   >
+                    <button
+                      type="button"
+                      style={{ ...buttonBase, background: "#166534", color: "white", fontSize: 11, whiteSpace: "nowrap" }}
+                      onClick={printWhiteboard}
+                      title="Print only the whiteboard"
+                    >
+                      Print
+                    </button>
+                    <button
+                      type="button"
+                      style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 11, whiteSpace: "nowrap" }}
+                      onClick={() => { void downloadWhiteboardPng(); }}
+                      title="Download whiteboard as PNG"
+                    >
+                      PNG
+                    </button>
                     <button
                       style={{
                         ...buttonBase,
@@ -14596,7 +14830,7 @@ function CoachBoardWebApp() {
               }}
             >
               {tool !== "Select" && (
-                <div
+                <div data-coachboard-export-exclude="true"
                   style={{
                     position: "absolute",
                     left: "50%",
@@ -14642,7 +14876,7 @@ function CoachBoardWebApp() {
                 </div>
               )}
               {fieldFullscreen && showGamePlan && selectedGamePlanId && (
-                <div
+                <div data-coachboard-export-exclude="true"
                   style={{
                     position: "absolute",
                     left: "50%",
@@ -14693,7 +14927,7 @@ function CoachBoardWebApp() {
                 </div>
               )}
               {fieldFullscreen && showGamePlan && selectedGamePlanId && (
-                <div
+                <div data-coachboard-export-exclude="true"
                   style={{
                     position: "absolute",
                     left: 18,
