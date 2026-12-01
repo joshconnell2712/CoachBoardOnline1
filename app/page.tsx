@@ -2258,6 +2258,135 @@ async function coachBoardFieldAsPng(source: HTMLDivElement): Promise<Blob> {
   }
 }
 
+// Downloads the whiteboard itself as a single-page, landscape Letter PDF.
+// No play-name box, notes panel, headings or editable form fields are added.
+// The original field proportions are preserved, with narrow print margins.
+function makeCoachBoardLandscapePdf(
+  jpegBytes: Uint8Array,
+  imageWidth: number,
+  imageHeight: number,
+): Blob {
+  const pageWidth = 792; // 11 inches
+  const pageHeight = 612; // 8.5 inches
+  const margin = 16;
+  const maxWidth = pageWidth - margin * 2;
+  const maxHeight = pageHeight - margin * 2;
+  const imageScale = Math.min(
+    maxWidth / Math.max(1, imageWidth),
+    maxHeight / Math.max(1, imageHeight),
+  );
+  const drawWidth = imageWidth * imageScale;
+  const drawHeight = imageHeight * imageScale;
+  const drawX = (pageWidth - drawWidth) / 2;
+  const drawY = (pageHeight - drawHeight) / 2;
+  const number = (value: number) => Number(value.toFixed(4)).toString();
+
+  const pageDrawing = [
+    'q',
+    '1 1 1 rg',
+    `0 0 ${pageWidth} ${pageHeight} re f`,
+    'Q',
+    'q',
+    `${number(drawWidth)} 0 0 ${number(drawHeight)} ${number(drawX)} ${number(drawY)} cm`,
+    '/FieldImage Do',
+    'Q',
+  ].join('\n') + '\n';
+
+  const encode = (value: string) => new TextEncoder().encode(value);
+  const imageHeader =
+    `<< /Type /XObject /Subtype /Image /Width ${imageWidth} /Height ${imageHeight} ` +
+    `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`;
+  const headerBytes = encode(imageHeader);
+  const endStream = encode('\nendstream');
+  const imageStream = new Uint8Array(headerBytes.length + jpegBytes.length + endStream.length);
+  imageStream.set(headerBytes, 0);
+  imageStream.set(jpegBytes, headerBytes.length);
+  imageStream.set(endStream, headerBytes.length + jpegBytes.length);
+  const drawingBytes = encode(pageDrawing);
+
+  // A minimal five-object PDF: catalog, pages, page, JPEG image, drawing stream.
+  const objects: (string | Uint8Array)[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] ` +
+      '/Resources << /XObject << /FieldImage 4 0 R >> >> /Contents 5 0 R >>',
+    imageStream,
+    `<< /Length ${drawingBytes.length} >>\nstream\n${pageDrawing}endstream`,
+  ];
+
+  // Write exact byte offsets: JPEG image data must not be encoded as text.
+  const pieces: Uint8Array[] = [];
+  let length = 0;
+  const append = (bytes: Uint8Array) => {
+    pieces.push(bytes);
+    length += bytes.length;
+  };
+  const appendText = (value: string) => append(encode(value));
+  appendText('%PDF-1.7\n%CoachBoard whiteboard PDF\n');
+  const offsets: number[] = [0];
+  objects.forEach((object, index) => {
+    offsets.push(length);
+    appendText(`${index + 1} 0 obj\n`);
+    append(typeof object === 'string' ? encode(object) : object);
+    appendText('\nendobj\n');
+  });
+  const xrefStart = length;
+  appendText(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`);
+  offsets.slice(1).forEach((offset) => {
+    appendText(`${String(offset).padStart(10, '0')} 00000 n \n`);
+  });
+  appendText(
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\n` +
+      `startxref\n${xrefStart}\n%%EOF\n`,
+  );
+  const pdf = new Uint8Array(length);
+  let cursor = 0;
+  pieces.forEach((piece) => {
+    pdf.set(piece, cursor);
+    cursor += piece.length;
+  });
+  return new Blob([pdf.buffer as ArrayBuffer], { type: 'application/pdf' });
+}
+
+async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
+  const png = await coachBoardFieldAsPng(source);
+  const imageUrl = URL.createObjectURL(png);
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error('Unable to render whiteboard image for PDF.'));
+      image.src = imageUrl;
+    });
+
+    // Up to 2400px on the long side keeps the exported board crisp on paper.
+    const scale = Math.min(1, 2400 / Math.max(image.naturalWidth, image.naturalHeight));
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas is unavailable for PDF export.');
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    const jpeg = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(resolve, 'image/jpeg', 0.94);
+    });
+    if (!jpeg || jpeg.type !== 'image/jpeg') {
+      throw new Error('This browser could not encode the whiteboard as JPEG.');
+    }
+    return makeCoachBoardLandscapePdf(
+      new Uint8Array(await jpeg.arrayBuffer()),
+      width,
+      height,
+    );
+  } finally {
+    URL.revokeObjectURL(imageUrl);
+  }
+}
+
 type RoomCoach = {
   userId: string;
   name: string;
@@ -2611,29 +2740,28 @@ function CoachBoardWebApp() {
       }
     }
 
-    async function downloadWhiteboardPng() {
+    async function downloadWhiteboardPdf() {
       const source = fieldRef.current;
       if (!source) return;
 
       try {
-        const png = await coachBoardFieldAsPng(source);
-        const pngUrl = URL.createObjectURL(png);
-        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-        const link = document.createElement("a");
-        link.href = pngUrl;
-        link.download = `CoachBoard-${coachFocus}-${stamp}.png`;
+        const pdf = await coachBoardFieldAsLandscapePdf(source);
+        const url = URL.createObjectURL(pdf);
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `CoachBoard-${coachFocus}-${stamp}.pdf`;
         document.body.appendChild(link);
         link.click();
         link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(pngUrl), 5000);
+        window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       } catch (error) {
-        console.error("Unable to download the CoachBoard whiteboard:", error);
+        console.error('Unable to download the CoachBoard whiteboard PDF:', error);
         window.alert(
-          "This browser couldn't create the PNG. Try Print Whiteboard and choose Save as PDF instead.",
+          'Could not create the PDF. Try Print Whiteboard and select Save as PDF.',
         );
       }
     }
-
 
   // Offense/Defense use the same editable board. Special Teams has a separate
   // formation, so remember the normal board before loading a kicking unit.
@@ -14136,9 +14264,10 @@ function CoachBoardWebApp() {
                   <button
                     type="button"
                     style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 12 }}
-                    onClick={() => { void downloadWhiteboardPng(); }}
+                    onClick={() => { void downloadWhiteboardPdf(); }}
+                    title="Download only the current whiteboard as a landscape PDF"
                   >
-                    Download PNG
+                    Download PDF
                   </button>
                 </div>
               </details>
@@ -14238,10 +14367,10 @@ function CoachBoardWebApp() {
                     <button
                       type="button"
                       style={{ ...buttonBase, background: "#1d4ed8", color: "white", fontSize: 11, whiteSpace: "nowrap" }}
-                      onClick={() => { void downloadWhiteboardPng(); }}
-                      title="Download whiteboard as PNG"
+                      onClick={() => { void downloadWhiteboardPdf(); }}
+                      title="Download only the whiteboard as a landscape PDF"
                     >
-                      PNG
+                      PDF
                     </button>
                     <button
                       style={{
