@@ -2316,32 +2316,62 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
     throw new Error("Whiteboard is not ready to export. Open the field and retry.");
   }
 
-  // html2canvas may place native <button> text against the bottom border
-  // instead of the center. Measure original markers so export lettering can
-  // be painted precisely at the center of each square or circle.
-  const fieldPlayerLabels = Array.from(
+  // The browser and html2canvas lay out native <button> text differently.
+  // Repainting only the text (the previous fix) made labels drift away from
+  // their icons because their render coordinate systems could disagree.
+  // Instead we capture EACH icon's position, paint the underlying field
+  // without the player buttons, and then draw icon + label as one object.
+  // This keeps player labels centered in the same geometry as their icon.
+  type PrintPlayerMarker = {
+    text: string;
+    centerX: number;
+    centerY: number;
+    width: number;
+    height: number;
+    kind: "circle" | "square" | "triangle";
+    cornerRadius: number;
+    background: string;
+    foreground: string;
+    border: string;
+    borderWidth: number;
+    fontFamily: string;
+    fontWeight: string;
+    fontSize: number;
+    order: number;
+    originalIndex: number;
+  };
+
+  const playerMarkers: PrintPlayerMarker[] = Array.from(
     source.querySelectorAll<HTMLButtonElement>(
       '[data-coachboard-player-label="true"]',
     ),
-  ).map((button) => {
+  ).map((button, originalIndex) => {
     const rect = button.getBoundingClientRect();
-    const computed = window.getComputedStyle(button);
-    const untransformedWidth = Math.max(1, button.offsetWidth);
+    const style = window.getComputedStyle(button);
+    const buttonScale = rect.width / Math.max(1, button.offsetWidth);
+    const isTriangle = style.clipPath !== "none" && style.clipPath.includes("polygon(");
+    const isCircle = style.borderTopLeftRadius.includes("%");
     return {
       text: button.textContent?.trim() ?? "",
       centerX: rect.left + rect.width / 2 - bounds.left,
       centerY: rect.top + rect.height / 2 - bounds.top,
       width: rect.width,
-      fontSize: parseFloat(computed.fontSize) * (rect.width / untransformedWidth),
-      fontWeight: computed.fontWeight,
-      fontFamily: computed.fontFamily,
-      fillColor: computed.color,
-      letterSpacing: computed.letterSpacing,
+      height: rect.height,
+      kind: isTriangle ? "triangle" : isCircle ? "circle" : "square",
+      cornerRadius: parseFloat(style.borderTopLeftRadius) * buttonScale || 0,
+      background: style.backgroundColor,
+      foreground: style.color,
+      border: style.borderTopColor,
+      borderWidth: (parseFloat(style.borderTopWidth) || 0) * buttonScale,
+      fontFamily: style.fontFamily || "Arial, sans-serif",
+      fontWeight: style.fontWeight || "900",
+      fontSize: (parseFloat(style.fontSize) || 12) * buttonScale,
+      order: parseInt(style.zIndex, 10) || 0,
+      originalIndex,
     };
   });
 
-  // Approximately 2400 pixels on the long side is sharp enough for Letter
-  // printing without creating an excessively large PDF or browser canvas.
+  // Approximately 2400 pixels on the long side keeps printouts sharp.
   const scale = Math.min(2, Math.max(1, 2400 / Math.max(fieldWidth, fieldHeight)));
   const canvas = await html2canvas(source, {
     backgroundColor: "#ffffff",
@@ -2349,58 +2379,109 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
     useCORS: true,
     allowTaint: false,
     logging: false,
+    // Suppress the native player buttons altogether: their layout/typography
+    // can differ in html2canvas, and the markers are redrawn as unified icons.
     ignoreElements: (element) =>
-      element.getAttribute("data-coachboard-export-exclude") === "true",
+      element.getAttribute("data-coachboard-export-exclude") === "true" ||
+      element.getAttribute("data-coachboard-player-label") === "true",
     onclone: (clonedDocument) => {
-      // Remove interactive tooltips, dragging hints and game-plan controls.
       clonedDocument
         .querySelectorAll('[data-coachboard-export-exclude="true"]')
         .forEach((element) => element.remove());
-      // Leave icons, outlines, player colors and positions intact. Hide only
-      // their text in the capture copy, which canvas will re-draw centered.
       clonedDocument
-        .querySelectorAll<HTMLButtonElement>('[data-coachboard-player-label="true"]')
-        .forEach((button) => {
-          button.style.color = "transparent";
-        });
+        .querySelectorAll('[data-coachboard-player-label="true"]')
+        .forEach((element) => element.remove());
     },
   });
 
   if (canvas.width < 20 || canvas.height < 20) {
     throw new Error("Whiteboard capture was empty. Retry after it finishes rendering.");
   }
-
-  // Render the label ink after html2canvas, avoiding its native button text
-  // baseline bug. Canvas font metrics let us center the *visible glyphs*, not
-  // just the font line box. Player positions, colors and saved data are untouched.
   const context = canvas.getContext("2d");
   if (!context) {
-    throw new Error("The browser could not finish rendering the player labels.");
+    throw new Error("The browser could not finish drawing the player icons.");
   }
   const pixelScaleX = canvas.width / bounds.width;
   const pixelScaleY = canvas.height / bounds.height;
-  fieldPlayerLabels.forEach((marker) => {
-    if (!marker.text) return;
-    context.save();
-    const fontPixels = marker.fontSize * pixelScaleY;
-    context.font = `${marker.fontWeight} ${fontPixels}px ${marker.fontFamily}`;
-    context.fillStyle = marker.fillColor;
-    context.textAlign = "center";
-    context.textBaseline = "alphabetic";
-    const metrics = context.measureText(marker.text);
-    const ascent = metrics.actualBoundingBoxAscent || fontPixels * 0.72;
-    const descent = metrics.actualBoundingBoxDescent || fontPixels * 0.15;
-    const centerX = marker.centerX * pixelScaleX;
-    const centerY = marker.centerY * pixelScaleY;
-    const baseline = centerY + (ascent - descent) / 2;
-    context.fillText(
-      marker.text,
-      centerX,
-      baseline,
-      Math.max(1, (marker.width - 3) * pixelScaleX),
-    );
-    context.restore();
-  });
+
+  // Reconstruct the player icon AND label in one canvas coordinate system.
+  // Uses the live player's bounding box and computed colors but never edits
+  // the live HTML, saved formations, or any React state.
+  playerMarkers
+    .sort((a, b) => a.order - b.order || a.originalIndex - b.originalIndex)
+    .forEach((marker) => {
+      const centerX = marker.centerX * pixelScaleX;
+      const centerY = marker.centerY * pixelScaleY;
+      const width = Math.max(3, marker.width * pixelScaleX);
+      const height = Math.max(3, marker.height * pixelScaleY);
+      const left = centerX - width / 2;
+      const top = centerY - height / 2;
+      const borderWidth = Math.max(0, marker.borderWidth * pixelScaleX);
+      const inset = borderWidth / 2;
+      const x = left + inset;
+      const y = top + inset;
+      const w = Math.max(1, width - borderWidth);
+      const h = Math.max(1, height - borderWidth);
+
+      context.save();
+      context.beginPath();
+      if (marker.kind === "circle") {
+        context.ellipse(centerX, centerY, w / 2, h / 2, 0, 0, Math.PI * 2);
+      } else if (marker.kind === "triangle") {
+        context.moveTo(centerX, y);
+        context.lineTo(x, y + h);
+        context.lineTo(x + w, y + h);
+        context.closePath();
+      } else {
+        const r = Math.min(
+          Math.max(0, marker.cornerRadius * pixelScaleX),
+          w / 2,
+          h / 2,
+        );
+        context.moveTo(x + r, y);
+        context.lineTo(x + w - r, y);
+        context.quadraticCurveTo(x + w, y, x + w, y + r);
+        context.lineTo(x + w, y + h - r);
+        context.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+        context.lineTo(x + r, y + h);
+        context.quadraticCurveTo(x, y + h, x, y + h - r);
+        context.lineTo(x, y + r);
+        context.quadraticCurveTo(x, y, x + r, y);
+        context.closePath();
+      }
+      context.shadowColor = "rgba(0,0,0,0.35)";
+      context.shadowBlur = 2.5 * pixelScaleX;
+      context.shadowOffsetY = 1.5 * pixelScaleY;
+      context.fillStyle = marker.background;
+      context.fill();
+      context.shadowColor = "transparent";
+      context.shadowBlur = 0;
+      context.shadowOffsetY = 0;
+      if (borderWidth > 0) {
+        context.lineWidth = borderWidth;
+        context.strokeStyle = marker.border;
+        context.stroke();
+      }
+
+      if (marker.text) {
+        const fontPixels = Math.max(1, marker.fontSize * pixelScaleY);
+        context.font = `${marker.fontWeight} ${fontPixels}px ${marker.fontFamily}`;
+        context.fillStyle = marker.foreground;
+        context.textAlign = "center";
+        context.textBaseline = "alphabetic";
+        const ink = context.measureText(marker.text);
+        const ascent = ink.actualBoundingBoxAscent || fontPixels * 0.72;
+        const descent = ink.actualBoundingBoxDescent || fontPixels * 0.18;
+        const textCenterY = centerY + (marker.kind === "triangle" ? h * 0.10 : 0);
+        context.fillText(
+          marker.text,
+          centerX,
+          textCenterY + (ascent - descent) / 2,
+          Math.max(1, width - 2 * borderWidth - 2 * pixelScaleX),
+        );
+      }
+      context.restore();
+    });
 
   const jpeg = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob(resolve, "image/jpeg", 0.94);
