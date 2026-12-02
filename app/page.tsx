@@ -2316,6 +2316,30 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
     throw new Error("Whiteboard is not ready to export. Open the field and retry.");
   }
 
+  // html2canvas may place native <button> text against the bottom border
+  // instead of the center. Measure original markers so export lettering can
+  // be painted precisely at the center of each square or circle.
+  const fieldPlayerLabels = Array.from(
+    source.querySelectorAll<HTMLButtonElement>(
+      '[data-coachboard-player-label="true"]',
+    ),
+  ).map((button) => {
+    const rect = button.getBoundingClientRect();
+    const computed = window.getComputedStyle(button);
+    const untransformedWidth = Math.max(1, button.offsetWidth);
+    return {
+      text: button.textContent?.trim() ?? "",
+      centerX: rect.left + rect.width / 2 - bounds.left,
+      centerY: rect.top + rect.height / 2 - bounds.top,
+      width: rect.width,
+      fontSize: parseFloat(computed.fontSize) * (rect.width / untransformedWidth),
+      fontWeight: computed.fontWeight,
+      fontFamily: computed.fontFamily,
+      fillColor: computed.color,
+      letterSpacing: computed.letterSpacing,
+    };
+  });
+
   // Approximately 2400 pixels on the long side is sharp enough for Letter
   // printing without creating an excessively large PDF or browser canvas.
   const scale = Math.min(2, Math.max(1, 2400 / Math.max(fieldWidth, fieldHeight)));
@@ -2332,12 +2356,51 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
       clonedDocument
         .querySelectorAll('[data-coachboard-export-exclude="true"]')
         .forEach((element) => element.remove());
+      // Leave icons, outlines, player colors and positions intact. Hide only
+      // their text in the capture copy, which canvas will re-draw centered.
+      clonedDocument
+        .querySelectorAll<HTMLButtonElement>('[data-coachboard-player-label="true"]')
+        .forEach((button) => {
+          button.style.color = "transparent";
+        });
     },
   });
 
   if (canvas.width < 20 || canvas.height < 20) {
     throw new Error("Whiteboard capture was empty. Retry after it finishes rendering.");
   }
+
+  // Render the label ink after html2canvas, avoiding its native button text
+  // baseline bug. Canvas font metrics let us center the *visible glyphs*, not
+  // just the font line box. Player positions, colors and saved data are untouched.
+  const context = canvas.getContext("2d");
+  if (!context) {
+    throw new Error("The browser could not finish rendering the player labels.");
+  }
+  const pixelScaleX = canvas.width / bounds.width;
+  const pixelScaleY = canvas.height / bounds.height;
+  fieldPlayerLabels.forEach((marker) => {
+    if (!marker.text) return;
+    context.save();
+    const fontPixels = marker.fontSize * pixelScaleY;
+    context.font = `${marker.fontWeight} ${fontPixels}px ${marker.fontFamily}`;
+    context.fillStyle = marker.fillColor;
+    context.textAlign = "center";
+    context.textBaseline = "alphabetic";
+    const metrics = context.measureText(marker.text);
+    const ascent = metrics.actualBoundingBoxAscent || fontPixels * 0.72;
+    const descent = metrics.actualBoundingBoxDescent || fontPixels * 0.15;
+    const centerX = marker.centerX * pixelScaleX;
+    const centerY = marker.centerY * pixelScaleY;
+    const baseline = centerY + (ascent - descent) / 2;
+    context.fillText(
+      marker.text,
+      centerX,
+      baseline,
+      Math.max(1, (marker.width - 3) * pixelScaleX),
+    );
+    context.restore();
+  });
 
   const jpeg = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob(resolve, "image/jpeg", 0.94);
@@ -15817,6 +15880,7 @@ function CoachBoardWebApp() {
                 return (
                   <button
                     key={player.id}
+                    data-coachboard-player-label="true"
                     onPointerDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -15850,6 +15914,10 @@ function CoachBoardWebApp() {
                     }}
                     style={{
                       position: "absolute",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      boxSizing: "border-box",
                       width: playerPx,
                       height: playerPx,
                       borderRadius: isReadPlayer
@@ -15909,6 +15977,7 @@ function CoachBoardWebApp() {
               {offensePlayers.map((player) => (
                 <button
                   key={player.id}
+                  data-coachboard-player-label="true"
                   onPointerDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -15984,6 +16053,10 @@ function CoachBoardWebApp() {
                   }}
                   style={{
                     position: "absolute",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    boxSizing: "border-box",
                     width: playerPx,
                     height: playerPx,
                     borderRadius: "50%",
