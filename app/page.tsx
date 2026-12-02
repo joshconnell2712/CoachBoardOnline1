@@ -2303,197 +2303,228 @@ function makeCoachBoardLandscapePdf(
   return new Blob([pdf.buffer as ArrayBuffer], { type: 'application/pdf' });
 }
 
-async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
-  // html2canvas paints the real board into a canvas instead of loading an SVG
-  // <foreignObject> as an Image. Chromium can reject foreignObject images when
-  // nested SVGs/styles are present, which previously broke PDF export.
-  // Install once in the CoachBoard project: npm install html2canvas
-  const { default: html2canvas } = await import("html2canvas");
-  const bounds = source.getBoundingClientRect();
-  const fieldWidth = Math.max(1, Math.ceil(bounds.width));
-  const fieldHeight = Math.max(1, Math.ceil(bounds.height));
-  if (bounds.width < 20 || bounds.height < 20) {
-    throw new Error("Whiteboard is not ready to export. Open the field and retry.");
-  }
+// Export each player exactly where its on-screen button is anchored. We use
+// the field's own CSS coordinate system (offsetLeft / offsetTop), not viewport
+// rectangles; mixing viewport coordinates with html2canvas's off-screen clone
+// caused the PDF icons to grow and shift on scrolled/zoomed pages.
+type CoachBoardPdfPlayerMarker = {
+  label: string;
+  centerX: number;
+  centerY: number;
+  width: number;
+  height: number;
+  shape: "circle" | "square" | "triangle";
+  radius: number;
+  fill: string;
+  textColor: string;
+  stroke: string;
+  strokeWidth: number;
+  fontFamily: string;
+  fontWeight: string;
+  fontSize: number;
+  letterSpacing: string;
+  zIndex: number;
+  domOrder: number;
+};
 
-  // The browser and html2canvas lay out native <button> text differently.
-  // Repainting only the text (the previous fix) made labels drift away from
-  // their icons because their render coordinate systems could disagree.
-  // Instead we capture EACH icon's position, paint the underlying field
-  // without the player buttons, and then draw icon + label as one object.
-  // This keeps player labels centered in the same geometry as their icon.
-  type PrintPlayerMarker = {
-    text: string;
-    centerX: number;
-    centerY: number;
-    width: number;
-    height: number;
-    kind: "circle" | "square" | "triangle";
-    cornerRadius: number;
-    background: string;
-    foreground: string;
-    border: string;
-    borderWidth: number;
-    fontFamily: string;
-    fontWeight: string;
-    fontSize: number;
-    order: number;
-    originalIndex: number;
-  };
-
-  const playerMarkers: PrintPlayerMarker[] = Array.from(
-    source.querySelectorAll<HTMLButtonElement>(
-      '[data-coachboard-player-label="true"]',
-    ),
-  ).map((button, originalIndex) => {
-    const rect = button.getBoundingClientRect();
+function measureCoachBoardPdfPlayers(source: HTMLDivElement): CoachBoardPdfPlayerMarker[] {
+  return Array.from(
+    source.querySelectorAll<HTMLButtonElement>('[data-coachboard-player-label="true"]'),
+  ).map((button, domOrder) => {
     const style = window.getComputedStyle(button);
-    const buttonScale = rect.width / Math.max(1, button.offsetWidth);
-    const isTriangle = style.clipPath !== "none" && style.clipPath.includes("polygon(");
-    const isCircle = style.borderTopLeftRadius.includes("%");
+    // The real player uses translate(-50%, -50%) scale(s), so the button's
+    // CSS top/left ARE its visual center. offsetLeft/Top do not include page
+    // scrolling or parent transforms, unlike getBoundingClientRect().
+    const transform = style.transform;
+    const matrix = transform !== "none" ? new DOMMatrixReadOnly(transform) : null;
+    const scaleX = matrix ? Math.hypot(matrix.a, matrix.b) : 1;
+    const scaleY = matrix ? Math.hypot(matrix.c, matrix.d) : 1;
+    const circle = style.borderTopLeftRadius.includes("%") ||
+      style.borderTopLeftRadius === "50%";
+    const triangle = style.clipPath.includes("polygon(");
     return {
-      text: button.textContent?.trim() ?? "",
-      centerX: rect.left + rect.width / 2 - bounds.left,
-      centerY: rect.top + rect.height / 2 - bounds.top,
-      width: rect.width,
-      height: rect.height,
-      kind: isTriangle ? "triangle" : isCircle ? "circle" : "square",
-      cornerRadius: parseFloat(style.borderTopLeftRadius) * buttonScale || 0,
-      background: style.backgroundColor,
-      foreground: style.color,
-      border: style.borderTopColor,
-      borderWidth: (parseFloat(style.borderTopWidth) || 0) * buttonScale,
+      label: button.textContent?.trim() ?? "",
+      // Computed left/top are fractional CSS coordinates, relative to the
+      // field's padding box. Add its border inset to match the captured image.
+      centerX: source.clientLeft + Number.parseFloat(style.left),
+      centerY: source.clientTop + Number.parseFloat(style.top),
+      width: button.offsetWidth * scaleX,
+      height: button.offsetHeight * scaleY,
+      shape: triangle ? "triangle" : circle ? "circle" : "square",
+      radius: Number.parseFloat(style.borderTopLeftRadius) * scaleX || 0,
+      fill: style.backgroundColor || "white",
+      textColor: style.color || "black",
+      stroke: style.borderTopColor || "black",
+      strokeWidth: (Number.parseFloat(style.borderTopWidth) || 0) * scaleX,
       fontFamily: style.fontFamily || "Arial, sans-serif",
       fontWeight: style.fontWeight || "900",
-      fontSize: (parseFloat(style.fontSize) || 12) * buttonScale,
-      order: parseInt(style.zIndex, 10) || 0,
-      originalIndex,
+      fontSize: (Number.parseFloat(style.fontSize) || 12) * scaleY,
+      letterSpacing: style.letterSpacing,
+      zIndex: Number.parseInt(style.zIndex, 10) || 0,
+      domOrder,
     };
   });
+}
 
-  // Approximately 2400 pixels on the long side keeps printouts sharp.
-  const scale = Math.min(2, Math.max(1, 2400 / Math.max(fieldWidth, fieldHeight)));
-  const canvas = await html2canvas(source, {
+function drawCoachBoardPlayersInExportClone(
+  doc: Document,
+  field: HTMLDivElement,
+  width: number,
+  height: number,
+  markers: CoachBoardPdfPlayerMarker[],
+) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = doc.createElementNS(ns, "svg");
+  svg.setAttribute("xmlns", ns);
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("aria-hidden", "true");
+  svg.style.position = "absolute";
+  svg.style.left = "0";
+  svg.style.top = "0";
+  svg.style.width = "100%";
+  svg.style.height = "100%";
+  svg.style.zIndex = "2600";
+  svg.style.pointerEvents = "none";
+  svg.style.overflow = "visible";
+
+  const add = (tag: string, parent: Element, attrs: Record<string, string>) => {
+    const child = doc.createElementNS(ns, tag);
+    Object.entries(attrs).forEach(([key, value]) => child.setAttribute(key, value));
+    parent.appendChild(child);
+    return child;
+  };
+
+  // Original buttons are above the route and annotation SVGs; the overlay
+  // retains that layering and renders the label together with each icon.
+  markers
+    .slice()
+    .sort((a, b) => a.zIndex - b.zIndex || a.domOrder - b.domOrder)
+    .forEach((marker) => {
+      const x = marker.centerX;
+      const y = marker.centerY;
+      const w = Math.max(2, marker.width);
+      const h = Math.max(2, marker.height);
+      const strokeWidth = marker.strokeWidth;
+      const group = add("g", svg, {});
+      const common = {
+        "fill": marker.fill,
+        "stroke": marker.stroke,
+        "stroke-width": String(strokeWidth),
+      };
+      if (marker.shape === "circle") {
+        add("ellipse", group, {
+          "cx": String(x), "cy": String(y),
+          "rx": String(Math.max(1, (w - strokeWidth) / 2)),
+          "ry": String(Math.max(1, (h - strokeWidth) / 2)),
+          ...common,
+        });
+      } else if (marker.shape === "triangle") {
+        add("polygon", group, {
+          "points": `${x},${y - h / 2 + strokeWidth} ${x - w / 2 + strokeWidth},${y + h / 2 - strokeWidth} ${x + w / 2 - strokeWidth},${y + h / 2 - strokeWidth}`,
+          ...common,
+        });
+      } else {
+        add("rect", group, {
+          "x": String(x - w / 2 + strokeWidth / 2),
+          "y": String(y - h / 2 + strokeWidth / 2),
+          "width": String(Math.max(1, w - strokeWidth)),
+          "height": String(Math.max(1, h - strokeWidth)),
+          "rx": String(Math.min(marker.radius, w / 2, h / 2)),
+          "ry": String(Math.min(marker.radius, w / 2, h / 2)),
+          ...common,
+        });
+      }
+      if (marker.label) {
+        const label = add("text", group, {
+          "x": String(x),
+          "y": String(y + (marker.shape === "triangle" ? h * 0.08 : 0)),
+          "fill": marker.textColor,
+          "stroke": "none",
+          "text-anchor": "middle",
+          "dominant-baseline": "central",
+          "alignment-baseline": "middle",
+          "font-family": marker.fontFamily,
+          "font-weight": marker.fontWeight,
+          "font-size": String(marker.fontSize),
+        });
+        if (marker.letterSpacing !== "normal") {
+          label.setAttribute("letter-spacing", marker.letterSpacing);
+        }
+        // Fit long position labels inside the icon without disturbing its
+        // anchor. Native button sizing is preserved on the actual whiteboard.
+        const safeWidth = Math.max(4, w - strokeWidth * 2 - 3);
+        const estimatedWidth = marker.fontSize * marker.label.length * 0.62;
+        if (estimatedWidth > safeWidth) {
+          label.setAttribute("textLength", String(safeWidth));
+          label.setAttribute("lengthAdjust", "spacingAndGlyphs");
+        }
+        label.textContent = marker.label;
+      }
+    });
+
+  field.appendChild(svg);
+}
+
+async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
+  // The field background/yard lines/routes are captured as the browser draws
+  // them. Only native <button> player icons are swapped for SVG in a throwaway
+  // clone to avoid html2canvas's button text-layout bug.
+  const { default: html2canvas } = await import("html2canvas");
+  const width = source.offsetWidth;
+  const height = source.offsetHeight;
+  if (width < 20 || height < 20) {
+    throw new Error("Whiteboard is not ready to export. Open the field and retry.");
+  }
+  const markers = measureCoachBoardPdfPlayers(source);
+  if (!markers.length) {
+    throw new Error("The whiteboard has no player markers to capture yet.");
+  }
+
+  const captured = await html2canvas(source, {
     backgroundColor: "#ffffff",
-    scale,
+    // Export in the same CSS space for both the field and player SVG. The
+    // library applies pixel scaling to the COMPLETE cloned board as one image.
+    scale: Math.min(2, Math.max(1, 2400 / Math.max(width, height))),
     useCORS: true,
     allowTaint: false,
     logging: false,
-    // Suppress the native player buttons altogether: their layout/typography
-    // can differ in html2canvas, and the markers are redrawn as unified icons.
-    ignoreElements: (element) =>
-      element.getAttribute("data-coachboard-export-exclude") === "true" ||
-      element.getAttribute("data-coachboard-player-label") === "true",
-    onclone: (clonedDocument) => {
-      clonedDocument
+    // The clone callback is synchronous. The live board is never modified.
+    onclone: (documentCopy, fieldCopy) => {
+      documentCopy
         .querySelectorAll('[data-coachboard-export-exclude="true"]')
         .forEach((element) => element.remove());
-      clonedDocument
+      const clone = fieldCopy as HTMLDivElement;
+      // Keep the export clone at the original field dimensions, even if the
+      // off-screen capture iframe has a different responsive viewport.
+      clone.style.width = `${width}px`;
+      clone.style.height = `${height}px`;
+      clone.style.minWidth = `${width}px`;
+      clone.style.minHeight = `${height}px`;
+      clone.style.maxWidth = "none";
+      clone.style.maxHeight = "none";
+      clone.style.aspectRatio = "auto";
+      clone
         .querySelectorAll('[data-coachboard-player-label="true"]')
-        .forEach((element) => element.remove());
+        .forEach((button) => button.remove());
+      drawCoachBoardPlayersInExportClone(documentCopy, clone, width, height, markers);
     },
   });
 
-  if (canvas.width < 20 || canvas.height < 20) {
+  if (captured.width < 20 || captured.height < 20) {
     throw new Error("Whiteboard capture was empty. Retry after it finishes rendering.");
   }
-  const context = canvas.getContext("2d");
-  if (!context) {
-    throw new Error("The browser could not finish drawing the player icons.");
-  }
-  const pixelScaleX = canvas.width / bounds.width;
-  const pixelScaleY = canvas.height / bounds.height;
-
-  // Reconstruct the player icon AND label in one canvas coordinate system.
-  // Uses the live player's bounding box and computed colors but never edits
-  // the live HTML, saved formations, or any React state.
-  playerMarkers
-    .sort((a, b) => a.order - b.order || a.originalIndex - b.originalIndex)
-    .forEach((marker) => {
-      const centerX = marker.centerX * pixelScaleX;
-      const centerY = marker.centerY * pixelScaleY;
-      const width = Math.max(3, marker.width * pixelScaleX);
-      const height = Math.max(3, marker.height * pixelScaleY);
-      const left = centerX - width / 2;
-      const top = centerY - height / 2;
-      const borderWidth = Math.max(0, marker.borderWidth * pixelScaleX);
-      const inset = borderWidth / 2;
-      const x = left + inset;
-      const y = top + inset;
-      const w = Math.max(1, width - borderWidth);
-      const h = Math.max(1, height - borderWidth);
-
-      context.save();
-      context.beginPath();
-      if (marker.kind === "circle") {
-        context.ellipse(centerX, centerY, w / 2, h / 2, 0, 0, Math.PI * 2);
-      } else if (marker.kind === "triangle") {
-        context.moveTo(centerX, y);
-        context.lineTo(x, y + h);
-        context.lineTo(x + w, y + h);
-        context.closePath();
-      } else {
-        const r = Math.min(
-          Math.max(0, marker.cornerRadius * pixelScaleX),
-          w / 2,
-          h / 2,
-        );
-        context.moveTo(x + r, y);
-        context.lineTo(x + w - r, y);
-        context.quadraticCurveTo(x + w, y, x + w, y + r);
-        context.lineTo(x + w, y + h - r);
-        context.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-        context.lineTo(x + r, y + h);
-        context.quadraticCurveTo(x, y + h, x, y + h - r);
-        context.lineTo(x, y + r);
-        context.quadraticCurveTo(x, y, x + r, y);
-        context.closePath();
-      }
-      context.shadowColor = "rgba(0,0,0,0.35)";
-      context.shadowBlur = 2.5 * pixelScaleX;
-      context.shadowOffsetY = 1.5 * pixelScaleY;
-      context.fillStyle = marker.background;
-      context.fill();
-      context.shadowColor = "transparent";
-      context.shadowBlur = 0;
-      context.shadowOffsetY = 0;
-      if (borderWidth > 0) {
-        context.lineWidth = borderWidth;
-        context.strokeStyle = marker.border;
-        context.stroke();
-      }
-
-      if (marker.text) {
-        const fontPixels = Math.max(1, marker.fontSize * pixelScaleY);
-        context.font = `${marker.fontWeight} ${fontPixels}px ${marker.fontFamily}`;
-        context.fillStyle = marker.foreground;
-        context.textAlign = "center";
-        context.textBaseline = "alphabetic";
-        const ink = context.measureText(marker.text);
-        const ascent = ink.actualBoundingBoxAscent || fontPixels * 0.72;
-        const descent = ink.actualBoundingBoxDescent || fontPixels * 0.18;
-        const textCenterY = centerY + (marker.kind === "triangle" ? h * 0.10 : 0);
-        context.fillText(
-          marker.text,
-          centerX,
-          textCenterY + (ascent - descent) / 2,
-          Math.max(1, width - 2 * borderWidth - 2 * pixelScaleX),
-        );
-      }
-      context.restore();
-    });
-
   const jpeg = await new Promise<Blob | null>((resolve) => {
-    canvas.toBlob(resolve, "image/jpeg", 0.94);
+    captured.toBlob(resolve, "image/jpeg", 0.94);
   });
   if (!jpeg || jpeg.type !== "image/jpeg") {
-    throw new Error("Your browser could not convert the whiteboard image to PDF.");
+    throw new Error("The browser could not create the whiteboard PDF image.");
   }
-
   return makeCoachBoardLandscapePdf(
     new Uint8Array(await jpeg.arrayBuffer()),
-    canvas.width,
-    canvas.height,
+    captured.width,
+    captured.height,
   );
 }
 
