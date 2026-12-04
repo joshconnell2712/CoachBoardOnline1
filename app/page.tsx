@@ -2825,7 +2825,7 @@ function CoachBoardWebApp() {
   const [fieldTemplate, setFieldTemplate] = useState<FieldTemplate>(
     DEFAULT_FIELD_TEMPLATE,
   );
-  const [fieldBlackWhiteMode, setFieldBlackWhiteMode] = useState(false);
+  const [fieldBlackWhiteMode, setFieldBlackWhiteMode] = useState(true);
   const [ballSpot, setBallSpot] = useState<BallSpot>("middle");
   const fieldRef = useRef<HTMLDivElement | null>(null);
   const [exportingWhiteboardPdf, setExportingWhiteboardPdf] = useState(false);
@@ -7158,6 +7158,15 @@ function CoachBoardWebApp() {
   }, [fieldTemplate]);
 
   useEffect(() => {
+    // One-time default update: old versions automatically saved OFF even if
+    // the coach never picked a field color. Start everyone in B&W once, then
+    // keep the coach's explicit ON/OFF preference on future visits.
+    const initializedKey = "coachboard_bw_default_on_initialized_v1";
+    if (window.localStorage.getItem(initializedKey) !== "true") {
+      window.localStorage.setItem(initializedKey, "true");
+      setFieldBlackWhiteMode(true);
+      return;
+    }
     const saved = window.localStorage.getItem("coachboard_black_white_mode");
     if (saved !== null) {
       setFieldBlackWhiteMode(saved === "true");
