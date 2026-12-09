@@ -7423,7 +7423,7 @@ function ScoutDataTable({
         </table>
       </div>
       <p style={{fontSize: 11, color: "#64748b", margin: "9px 0 0"}}>
-        * Fewer than {minSample} snaps. Results are descriptive, not a reliable tendency. Success and explosive rates use CoachBoard's existing play-grading thresholds.
+        * Fewer than {minSample} snaps. Results are descriptive, not a reliable tendency. Success and explosive rates use CoachBoard&apos;s existing play-grading thresholds.
       </p>
     </section>
   );
