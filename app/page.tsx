@@ -2174,9 +2174,30 @@ function SmallButton({
 
 // Whiteboard-only print/export utilities. These operate on a DOM copy, not on
 // React state or stored formations, so exporting never changes the live board.
-// Downloads the whiteboard itself as a single-page, landscape Letter PDF.
+// Both print and PDF export use landscape Letter paper. If the field canvas is
+// taller than it is wide, rotate its pixels as one image so it fills much more
+// of the landscape page without cropping/stretching any players or routes.
+function orientCoachBoardCanvasForLandscape(
+  source: HTMLCanvasElement,
+): HTMLCanvasElement {
+  if (source.width >= source.height) return source;
+
+  const rotated = document.createElement("canvas");
+  rotated.width = source.height;
+  rotated.height = source.width;
+  const context = rotated.getContext("2d");
+  if (!context) {
+    throw new Error("Could not prepare the landscape whiteboard image.");
+  }
+  context.translate(rotated.width, 0);
+  context.rotate(Math.PI / 2);
+  context.drawImage(source, 0, 0);
+  return rotated;
+}
+
+// Export the complete whiteboard as a single-page, landscape Letter PDF.
 // No play-name box, notes panel, headings or editable form fields are added.
-// The original field proportions are preserved, with narrow print margins.
+// The field proportions are preserved; no content is cropped or stretched.
 function makeCoachBoardLandscapePdf(
   jpegBytes: Uint8Array,
   imageWidth: number,
@@ -2184,7 +2205,8 @@ function makeCoachBoardLandscapePdf(
 ): Blob {
   const pageWidth = 792; // 11 inches
   const pageHeight = 612; // 8.5 inches
-  const margin = 16;
+  // Maximize printable area while keeping a small safety inset for printers.
+  const margin = 8;
   const maxWidth = pageWidth - margin * 2;
   const maxHeight = pageHeight - margin * 2;
   const imageScale = Math.min(
@@ -2483,16 +2505,17 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
   // Both Print and Download PDF now use exactly the same high-fidelity field
   // capture. This keeps player icons, text, routes and yard lines together.
   const captured = await captureCoachBoardFieldCanvas(source);
+  const landscapeCanvas = orientCoachBoardCanvasForLandscape(captured);
   const jpeg = await new Promise<Blob | null>((resolve) => {
-    captured.toBlob(resolve, "image/jpeg", 0.94);
+    landscapeCanvas.toBlob(resolve, "image/jpeg", 0.94);
   });
   if (!jpeg || jpeg.type !== "image/jpeg") {
     throw new Error("The browser could not create the whiteboard PDF image.");
   }
   return makeCoachBoardLandscapePdf(
     new Uint8Array(await jpeg.arrayBuffer()),
-    captured.width,
-    captured.height,
+    landscapeCanvas.width,
+    landscapeCanvas.height,
   );
 }
 
@@ -2806,7 +2829,7 @@ function CoachBoardWebApp() {
 
       // Open immediately in the button's click handler so Chrome doesn't
       // block the new window while the asynchronous capture completes.
-      const printWindow = window.open("", "_blank", "width=1000,height=1100");
+      const printWindow = window.open("", "_blank", "width=1400,height=950");
       if (!printWindow) {
         window.alert("Allow pop-ups for CoachBoard to print your whiteboard.");
         return;
@@ -2820,18 +2843,21 @@ function CoachBoardWebApp() {
 <html lang="en"><head><meta charset="utf-8" />
 <title>CoachBoard - Print Whiteboard</title>
 <style>
-  @page { size: letter portrait; margin: 0.25in; }
+  @page { size: letter landscape; margin: 0; }
   * { box-sizing: border-box; }
   html, body { padding: 0; margin: 0; background: white; }
-  .sheet { width: 8in; height: 10.5in; margin: 0 auto;
-    display: flex; align-items: center; justify-content: center; }
-  #coachboard-print-image { display: block; max-width: 100%;
-    max-height: 100%; width: auto; height: auto; object-fit: contain; }
+  .sheet { width: 11in; height: 8.5in; margin: 0 auto; padding: 0.11in;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden; break-inside: avoid; page-break-inside: avoid; }
+  #coachboard-print-image { display: block; width: 100%; height: 100%;
+    object-fit: contain; }
   #coachboard-print-status { font: 14px Arial, sans-serif;
     text-align: center; color: #333; margin: 8px; }
   @media print {
-    html, body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    html, body { width: 11in; height: 8.5in; overflow: hidden;
+      -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     #coachboard-print-status { display: none; }
+    .sheet { width: 11in; height: 8.5in; }
   }
 </style></head><body>
 <div id="coachboard-print-status">Preparing your whiteboard for printing...</div>
@@ -2854,7 +2880,7 @@ function CoachBoardWebApp() {
         // A PNG embeds the complete green or black-and-white field, black
         // lines, numbered yards, player labels, routes and drawings as pixels.
         // This works even when Chrome disables 'Background graphics'.
-        const imageUrl = captured.toDataURL("image/png");
+        const imageUrl = orientCoachBoardCanvasForLandscape(captured).toDataURL("image/png");
         let printStarted = false;
         const showPrintDialog = () => {
           if (printStarted || printWindow.closed) return;
