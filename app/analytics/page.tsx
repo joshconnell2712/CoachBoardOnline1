@@ -5,7 +5,7 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import type { RealtimeChannel, User } from "@supabase/supabase-js";
 
-type Section = "command" | "setup" | "games" | "reports";
+type Section = "command" | "setup" | "games" | "tendencies" | "reports";
 type GameCenterSection = "offense" | "defense" | "specialTeams";
 type ReportSection = "offense" | "defense" | "specialTeams";
 type ReportScope = "game" | "season" | "allTime";
@@ -207,6 +207,7 @@ type ChartPlay = {
   distance: number;
   formation: string;
   motion: string;
+  defensiveFront?: string;
   play: string;
   tags: string[];
   playType: PlayType;
@@ -230,6 +231,7 @@ type EntryState = {
   dd: string;
   formation: string;
   motion: string;
+  defensiveFront: string;
   play: string;
   tags: string[];
   yards: string;
@@ -251,6 +253,7 @@ type EditPlayDraft = {
   dd: string;
   formation: string;
   motion: string;
+  defensiveFront: string;
   play: string;
   tags: string;
   yards: string;
@@ -461,6 +464,7 @@ export default function AnalyticsPage() {
     dd: "1 and 10",
     formation: "",
     motion: "",
+    defensiveFront: "",
     play: "",
     tags: [],
     yards: "",
@@ -802,6 +806,7 @@ export default function AnalyticsPage() {
       return {
         ...play,
         motion: play.motion ?? "",
+        defensiveFront: typeof play.defensiveFront === "string" ? play.defensiveFront : "",
         tags: Array.isArray(play.tags) ? play.tags : [],
         rusher: resolvePlayerInput(play.rusher, normalizedPlayers),
         passer: resolvePlayerInput(play.passer, normalizedPlayers),
@@ -1581,6 +1586,7 @@ export default function AnalyticsPage() {
       distance: parsed.distance,
       formation: formationName,
       motion: motionName,
+      defensiveFront: isPunt ? "" : entry.defensiveFront.trim(),
       play: playName,
       tags: savedTags,
       playType,
@@ -3091,6 +3097,7 @@ export default function AnalyticsPage() {
       dd: `${playToEdit.down} and ${playToEdit.distance}`,
       formation: playToEdit.formation ?? "",
       motion: playToEdit.motion ?? "",
+      defensiveFront: playToEdit.defensiveFront ?? "",
       play: playToEdit.play ?? "",
       tags: (playToEdit.tags ?? []).join(", "),
       yards: String(playToEdit.yards),
@@ -3153,6 +3160,7 @@ export default function AnalyticsPage() {
       dd: editPlayDraft.dd,
       formation: editPlayDraft.formation,
       motion: editPlayDraft.motion,
+      defensiveFront: editPlayDraft.defensiveFront,
       play: editPlayDraft.play,
       tags: [],
       yards: editPlayDraft.yards,
@@ -3212,6 +3220,7 @@ export default function AnalyticsPage() {
               distance: parsed.distance,
               formation: formationName,
               motion: motionName,
+              defensiveFront: isPunt ? "" : editPlayDraft.defensiveFront.trim(),
               play: playName,
               tags: savedTags,
               playType,
@@ -3668,6 +3677,11 @@ export default function AnalyticsPage() {
           onClick={() => setActiveSection("games")}
         />
         <NavButton
+          label="Tendencies"
+          active={activeSection === "tendencies"}
+          onClick={() => setActiveSection("tendencies")}
+        />
+        <NavButton
           label="Reports"
           active={activeSection === "reports"}
           onClick={() => setActiveSection("reports")}
@@ -3842,6 +3856,14 @@ export default function AnalyticsPage() {
                   list="formation-options"
                 />
                 <SheetInput
+                  label="Defensive Front"
+                  value={entry.defensiveFront}
+                  onChange={(value) => updateEntry("defensiveFront", value)}
+                  onKeyDown={handleEnterSave}
+                  list="offense-defensive-front-options"
+                  placeholder="3-4, 4-3, Odd, Even..."
+                />
+                <SheetInput
                   label="Motion"
                   value={entry.motion}
                   onChange={(value) => updateEntry("motion", value)}
@@ -3942,6 +3964,12 @@ export default function AnalyticsPage() {
               <datalist id="formation-options">
                 {formations.map((formation) => (
                   <option key={formation.id} value={formation.name} />
+                ))}
+              </datalist>
+
+              <datalist id="offense-defensive-front-options">
+                {["3-4", "4-3", "3-3 Stack", "4-2-5", "5-2", "4-4", "Odd", "Even", "Bear"].map((front) => (
+                  <option key={front} value={front} />
                 ))}
               </datalist>
 
@@ -4087,6 +4115,7 @@ export default function AnalyticsPage() {
                       <th style={modernThStyle}>#</th>
                       <th style={modernThStyle}>D & Dist</th>
                       <th style={modernThStyle}>Formation</th>
+                      <th style={modernThStyle}>Def. Front</th>
                       <th style={modernThStyle}>Motion</th>
                       <th style={modernThStyle}>Play</th>
                       <th style={modernThStyle}>Tags</th>
@@ -4106,7 +4135,7 @@ export default function AnalyticsPage() {
                   <tbody>
                     {currentGamePlays.length === 0 && (
                       <tr>
-                        <td style={emptyTdStyle} colSpan={17}>
+                        <td style={emptyTdStyle} colSpan={18}>
                           No plays entered yet. Type a play and press SAVE PLAY.
                         </td>
                       </tr>
@@ -4141,6 +4170,18 @@ export default function AnalyticsPage() {
                                     "formation",
                                     event.target.value,
                                   )
+                                }
+                              />
+                            </td>
+
+                            <td style={modernTdStyle}>
+                              <input
+                                style={inlineEditInputStyle}
+                                list="offense-defensive-front-options"
+                                value={editPlayDraft.defensiveFront}
+                                placeholder="3-4 / 4-3 / Odd"
+                                onChange={(event) =>
+                                  updateEditPlayDraft("defensiveFront", event.target.value)
                                 }
                               />
                             </td>
@@ -4382,6 +4423,7 @@ export default function AnalyticsPage() {
                             {row.down} and {row.distance}
                           </td>
                           <td style={modernTdStyle}>{row.formation}</td>
+                          <td style={modernTdStyle}>{row.defensiveFront || "—"}</td>
                           <td style={modernTdStyle}>{row.motion}</td>
                           <td style={modernTdStyle}>{row.play}</td>
                           <td style={modernTdStyle}>
@@ -6325,6 +6367,16 @@ export default function AnalyticsPage() {
         </section>
       )}
 
+      {activeSection === "tendencies" && (
+        <OffensiveSelfScout
+          plays={reportPlays}
+          scopeLabel={reportScopeLabel}
+          scope={reportScope}
+          setScope={setReportScope}
+          gameName={selectedGame ? `Week ${selectedGame.week} vs ${selectedGame.opponent}` : "No game selected"}
+        />
+      )}
+
       {activeSection === "reports" && (
         <section id="analytics-print-area">
           <div className="no-print" style={reportToolbarStyle}>
@@ -7219,6 +7271,359 @@ function formatDuration(totalSeconds: number) {
 function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
+
+// Offensive Self-Scout Phase 1. Derives results from previously saved charted plays.
+// No separate tendency database is required and existing chart data is untouched.
+type ScoutFrontClass = "Odd" | "Even" | "Unclassified" | "Not charted";
+type ScoutPlayType = "Run" | "Pass" | "RPO" | "Other";
+type ScoutGroup = {
+  name: string;
+  calls: number;
+  share: number;
+  runs: number;
+  passes: number;
+  rpos: number;
+  avgYards: number;
+  successRate: number;
+  explosiveRate: number;
+  uniqueCalls: number;
+  topPlay: string;
+  topPlayCalls: number;
+  topPlayRate: number;
+};
+
+function classifyScoutFront(front: string | undefined): ScoutFrontClass {
+  const label = (front ?? "").trim().toLowerCase();
+  if (!label) return "Not charted";
+  if (/\b(odd|odd-front)\b/.test(label)) return "Odd";
+  if (/\b(even|even-front)\b/.test(label)) return "Even";
+  // The first number is the number of down linemen in common 3-4/4-3/5-2/etc. notation.
+  const frontCount = label.match(/(?:^|\s)([2-6])\s*(?:-|\s|$)/);
+  if (frontCount) return Number(frontCount[1]) % 2 === 0 ? "Even" : "Odd";
+  return "Unclassified";
+}
+
+function scoutPlayKind(play: ChartPlay): ScoutPlayType {
+  if (play.playType === "Run") return "Run";
+  if (play.playType === "Pass" || play.playType === "Screen") return "Pass";
+  if (play.playType === "RPO") return "RPO";
+  return "Other";
+}
+
+function scoutSituation(play: ChartPlay): string {
+  const down = play.down;
+  const distance = play.distance;
+  if (down === 1) return "1st Down";
+  if (down === 4) return "4th Down";
+  if (down !== 2 && down !== 3) return "Other";
+  const band = distance <= 3 ? "Short (1-3)" : distance <= 6 ? "Medium (4-6)" : "Long (7+)";
+  return `${down}${down === 2 ? "nd" : "rd"} & ${band}`;
+}
+
+function scoutPct(numerator: number, denominator: number): number {
+  return denominator > 0 ? Math.round((numerator / denominator) * 100) : 0;
+}
+
+function makeScoutGroups(
+  rows: ChartPlay[],
+  keyOf: (play: ChartPlay) => string,
+): ScoutGroup[] {
+  const groups = new Map<string, { name: string; rows: ChartPlay[] }>();
+  rows.forEach((play) => {
+    const name = keyOf(play).trim() || "Not charted";
+    const key = name.toLowerCase();
+    const current = groups.get(key);
+    if (current) current.rows.push(play);
+    else groups.set(key, { name, rows: [play] });
+  });
+  return [...groups.values()].map(({ name, rows: groupRows }) => {
+    const counts = new Map<string, { name: string; count: number }>();
+    groupRows.forEach((play) => {
+      const playName = play.play.trim() || "Unspecified play";
+      const key = playName.toLowerCase();
+      const previous = counts.get(key);
+      counts.set(key, { name: previous?.name ?? playName, count: (previous?.count ?? 0) + 1 });
+    });
+    const mostCalled = [...counts.values()].sort((a,b) => b.count-a.count || a.name.localeCompare(b.name))[0];
+    const yards = groupRows.reduce((sum, play) => sum + play.yards, 0);
+    return {
+      name,
+      calls: groupRows.length,
+      share: scoutPct(groupRows.length, rows.length),
+      runs: groupRows.filter((play) => scoutPlayKind(play) === "Run").length,
+      passes: groupRows.filter((play) => scoutPlayKind(play) === "Pass").length,
+      rpos: groupRows.filter((play) => scoutPlayKind(play) === "RPO").length,
+      avgYards: groupRows.length ? Math.round((yards / groupRows.length) * 10) / 10 : 0,
+      successRate: scoutPct(groupRows.filter(isSuccess).length, groupRows.length),
+      explosiveRate: scoutPct(groupRows.filter((play) => classify(play) === "explosive").length, groupRows.length),
+      uniqueCalls: counts.size,
+      topPlay: mostCalled?.name ?? "—",
+      topPlayCalls: mostCalled?.count ?? 0,
+      topPlayRate: scoutPct(mostCalled?.count ?? 0, groupRows.length),
+    };
+  }).sort((a,b) => b.calls-a.calls || a.name.localeCompare(b.name));
+}
+
+const scoutCardStyle: React.CSSProperties = {
+  background: "#ffffff", border: "1px solid #dbe2ea", borderRadius: 16,
+  padding: 16, boxShadow: "0 4px 18px rgba(15,23,42,.035)",
+};
+const scoutSelectStyle: React.CSSProperties = {
+  minWidth: 160, width: "100%", height: 40, borderRadius: 9,
+  padding: "8px 10px", border: "1px solid #cbd5e1",
+  background: "white", color: "#0f172a", fontSize: 13,
+};
+
+function ScoutDataTable({
+  title,
+  groups,
+  minSample,
+  heading = "Group",
+  showTopPlay = true,
+}: {
+  title: string;
+  groups: ScoutGroup[];
+  minSample: number;
+  heading?: string;
+  showTopPlay?: boolean;
+}) {
+  return (
+    <section style={scoutCardStyle}>
+      <h3 style={{margin: "0 0 12px", fontSize: 16, color: "#0f172a"}}>{title}</h3>
+      <div style={{overflowX: "auto"}}>
+        <table style={{width: "100%", borderCollapse: "collapse", fontSize: 12, color: "#0f172a"}}>
+          <thead>
+            <tr style={{background: "#f1f5f9", textAlign: "left"}}>
+              {[heading,"Snaps","Share","Run / Pass / RPO","Run %","Pass %","Unique Plays","Avg Yds","Success","Explosive",...(showTopPlay?["Top Call","Top Call %"]:[])].map((label) => (
+                <th key={label} style={{padding: "10px 9px", whiteSpace: "nowrap", borderBottom: "1px solid #cbd5e1"}}>{label}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {groups.length === 0 && <tr><td colSpan={showTopPlay?12:10} style={{padding: 14, color: "#64748b"}}>No matching charted snaps.</td></tr>}
+            {groups.map((row) => (
+              <tr key={row.name} style={{borderBottom: "1px solid #e2e8f0"}}>
+                <td style={{padding: "10px 9px", fontWeight: 800, minWidth: 120}}>{row.name}</td>
+                <td style={{padding: "10px 9px", fontWeight: 750}}>{row.calls}{row.calls < minSample ? " *" : ""}</td>
+                <td style={{padding: "10px 9px"}}>{row.share}%</td>
+                <td style={{padding: "10px 9px", whiteSpace: "nowrap"}}>{row.runs} / {row.passes} / {row.rpos}</td>
+                <td style={{padding: "10px 9px"}}>{scoutPct(row.runs,row.calls)}%</td>
+                <td style={{padding: "10px 9px"}}>{scoutPct(row.passes,row.calls)}%</td>
+                <td style={{padding: "10px 9px"}}>{row.uniqueCalls}</td>
+                <td style={{padding: "10px 9px"}}>{row.avgYards.toFixed(1)}</td>
+                <td style={{padding: "10px 9px"}}>{row.successRate}%</td>
+                <td style={{padding: "10px 9px"}}>{row.explosiveRate}%</td>
+                {showTopPlay && <>
+                  <td style={{padding: "10px 9px"}}>{row.topPlay} <span style={{color: "#64748b"}}>({row.topPlayCalls})</span></td>
+                  <td style={{padding: "10px 9px",fontWeight: row.calls>=minSample && row.topPlayRate>=60?800:400,color:row.calls>=minSample && row.topPlayRate>=60?"#b91c1c":"#0f172a"}}>{row.topPlayRate}%</td>
+                </>}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p style={{fontSize: 11, color: "#64748b", margin: "9px 0 0"}}>
+        * Fewer than {minSample} snaps. Results are descriptive, not a reliable tendency. Success and explosive rates use CoachBoard's existing play-grading thresholds.
+      </p>
+    </section>
+  );
+}
+
+function OffensiveSelfScout({
+  plays,
+  scopeLabel,
+  scope,
+  setScope,
+  gameName,
+}: {
+  plays: ChartPlay[];
+  scopeLabel: string;
+  scope: ReportScope;
+  setScope: (scope: ReportScope) => void;
+  gameName: string;
+}) {
+  const [formationFilter, setFormationFilter] = useState("all");
+  const [frontFilter, setFrontFilter] = useState("all");
+  const [situationFilter, setSituationFilter] = useState("all");
+  const [minSample, setMinSample] = useState(8);
+
+  const eligible = useMemo(() => plays.filter((play) =>
+    !play.penalty && play.playType !== "Punt" &&
+    !(play.result ?? "").toUpperCase().includes("2PT") &&
+    play.formation !== "Special Teams",
+  ), [plays]);
+
+  const formationOptions = useMemo(() =>
+    [...new Set(eligible.map((play) => play.formation.trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b)),
+  [eligible]);
+
+  const filtered = useMemo(() => eligible.filter((play) => {
+    if (formationFilter !== "all" && play.formation.toLowerCase() !== formationFilter.toLowerCase()) return false;
+    if (frontFilter !== "all" && classifyScoutFront(play.defensiveFront) !== frontFilter) return false;
+    if (situationFilter !== "all" && scoutSituation(play) !== situationFilter) return false;
+    return true;
+  }), [eligible, formationFilter, frontFilter, situationFilter]);
+
+  const formationRows = useMemo(() => makeScoutGroups(filtered, (p)=>p.formation || "Unspecified"), [filtered]);
+  const situationRows = useMemo(() => makeScoutGroups(filtered, scoutSituation), [filtered]);
+  const frontRows = useMemo(() => makeScoutGroups(filtered, (p)=>classifyScoutFront(p.defensiveFront)), [filtered]);
+  const frontDetailRows = useMemo(() => makeScoutGroups(filtered, (p)=>p.defensiveFront || "Not charted"), [filtered]);
+  const playRows = useMemo(() => makeScoutGroups(filtered, (p)=>p.play || "Unspecified"), [filtered]);
+  const motionRows = useMemo(() => makeScoutGroups(filtered, (p)=>p.motion || "No Motion"), [filtered]);
+  const formationPlayRows = useMemo(() => makeScoutGroups(filtered, (p)=>`${p.formation || "Unspecified"} / ${p.play || "Unspecified"}`), [filtered]);
+  const formationFrontRows = useMemo(() => makeScoutGroups(filtered, (p)=>`${p.formation || "Unspecified"} / ${classifyScoutFront(p.defensiveFront)}`), [filtered]);
+
+  const total = filtered.length;
+  const runs = filtered.filter((p)=>scoutPlayKind(p)==="Run").length;
+  const passes = filtered.filter((p)=>scoutPlayKind(p)==="Pass").length;
+  const rpos = filtered.filter((p)=>scoutPlayKind(p)==="RPO").length;
+  const avg = total ? (filtered.reduce((sum,p)=>sum+p.yards,0)/total).toFixed(1) : "0.0";
+  const success = scoutPct(filtered.filter(isSuccess).length,total);
+  const chartedFronts = filtered.filter((p)=>classifyScoutFront(p.defensiveFront)!=="Not charted").length;
+  const classifiedFronts = filtered.filter((p)=>["Odd","Even"].includes(classifyScoutFront(p.defensiveFront))).length;
+
+  const insights = useMemo(() => {
+    const notes: string[] = [];
+    if (total === 0) return ["No matching snaps yet. Chart offensive plays or change the filters to begin your self-scout."];
+    if (total < minSample) return [`Only ${total} qualifying snaps match these filters. Add more plays before making tendency decisions.`];
+    const topFormation = formationRows[0];
+    if (topFormation && topFormation.calls >= minSample && topFormation.share >= 50) {
+      notes.push(`${topFormation.name} accounts for ${topFormation.calls} of ${total} snaps (${topFormation.share}%). Check whether opponents see a narrow formation menu in this situation.`);
+    }
+    const heavyCall = formationRows.find((row)=>row.calls>=minSample && row.topPlayRate>=60 && row.topPlay!=="Unspecified play");
+    if (heavyCall) notes.push(`${heavyCall.name}: ${heavyCall.topPlay} is called ${heavyCall.topPlayCalls} of ${heavyCall.calls} times (${heavyCall.topPlayRate}%). Review complementary calls from the same look.`);
+    const thinFormations = formationRows.filter((row)=>row.calls>0 && row.calls<3);
+    if (formationRows.length >= 3 && thinFormations.length >= 2) {
+      notes.push(`${thinFormations.length} formations have fewer than 3 snaps in the selected sample. Consider whether each formation has enough usage to evaluate its effectiveness.`);
+    }
+    const odd = frontRows.find((row)=>row.name==="Odd");
+    const even = frontRows.find((row)=>row.name==="Even");
+    if (odd && even && odd.calls>=minSample && even.calls>=minSample && Math.abs(odd.avgYards-even.avgYards)>=2) {
+      const better = odd.avgYards>even.avgYards?odd:even;
+      const worse = odd.avgYards>even.avgYards?even:odd;
+      notes.push(`Your selected plays average ${better.avgYards.toFixed(1)} yards vs ${better.name} fronts and ${worse.avgYards.toFixed(1)} vs ${worse.name} fronts. Review play and opponent context before attributing the difference to the front.`);
+    }
+    const thirdShort = situationRows.find((row)=>row.name==="3rd & Short (1-3)");
+    if (thirdShort && thirdShort.calls>=minSample && thirdShort.topPlayRate>=60) {
+      notes.push(`On 3rd-and-short, ${thirdShort.topPlay} is the call ${thirdShort.topPlayRate}% of the time (${thirdShort.topPlayCalls}/${thirdShort.calls}).`);
+    }
+    if (notes.length===0) notes.push(`This sample contains ${total} snaps and ${playRows.length} different play calls. Review the formation and situation tables for repeatable patterns.`);
+    return notes;
+  }, [total, minSample, formationRows, frontRows, situationRows, playRows.length]);
+
+  function downloadScoutCSV() {
+    const headings = ["Section","Group","Snaps","Share %","Runs","Passes","RPOs","Unique Plays","Avg Yards","Success %","Explosive %","Top Play","Top Play Snaps","Top Play %"];
+    const reportSets: Array<[string, ScoutGroup[]]> = [
+      ["Formation",formationRows],["Down & Distance",situationRows],
+      ["Odd/Even",frontRows],["Specific Front",frontDetailRows],
+      ["Play Call",playRows],["Motion",motionRows],["Formation + Play",formationPlayRows],
+      ["Formation + Front",formationFrontRows],
+    ];
+    const safeCsv = (value: string | number) => `"${String(value).replace(/"/g,'""')}"`;
+    const csvRows = [headings, ...reportSets.flatMap(([section,rows])=>rows.map((row)=>[
+      section,row.name,row.calls,row.share,row.runs,row.passes,row.rpos,
+      row.uniqueCalls,row.avgYards,row.successRate,row.explosiveRate,row.topPlay,row.topPlayCalls,row.topPlayRate,
+    ]))];
+    const csv = "\uFEFF"+csvRows.map((row)=>row.map(safeCsv).join(",")).join("\r\n");
+    const url=URL.createObjectURL(new Blob([csv], {type:"text/csv;charset=utf-8"}));
+    const a=document.createElement("a");
+    a.href=url;
+    a.download=`coachboard-self-scout-${scope}-${new Date().toISOString().slice(0,10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+
+  return <div style={{display:"grid",gap:14}}>
+    <section style={{...scoutCardStyle, background:"#0f172a",color:"#ffffff",border:"none",padding:"20px 22px"}}>
+      <div style={{fontSize:11,fontWeight:900,color:"#fca5a5",letterSpacing:".12em"}}>COACHBOARD / SELF-SCOUT</div>
+      <h2 style={{fontSize:25,margin:"6px 0"}}>Offensive Tendencies</h2>
+      <p style={{margin:"0 0 16px",color:"#cbd5e1",fontSize:13}}>
+        Real play-by-play analysis • {scopeLabel}{scope==="game" ? ` • ${gameName}` : ""}
+      </p>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(165px, 1fr))",gap:10}}>
+        <label style={{fontSize:12,fontWeight:800,display:"grid",gap:6}}>
+          Games / Season
+          <select style={scoutSelectStyle} value={scope} onChange={(e)=>setScope(e.target.value as ReportScope)}>
+            <option value="game">Current Game</option><option value="season">Selected Season</option><option value="allTime">All-Time</option>
+          </select>
+        </label>
+        <label style={{fontSize:12,fontWeight:800,display:"grid",gap:6}}>
+          Formation
+          <select style={scoutSelectStyle} value={formationFilter} onChange={(e)=>setFormationFilter(e.target.value)}>
+            <option value="all">All Formations</option>
+            {formationOptions.map((formation)=><option key={formation} value={formation}>{formation}</option>)}
+          </select>
+        </label>
+        <label style={{fontSize:12,fontWeight:800,display:"grid",gap:6}}>
+          Defensive Front
+          <select style={scoutSelectStyle} value={frontFilter} onChange={(e)=>setFrontFilter(e.target.value)}>
+            <option value="all">All Fronts</option><option value="Odd">Odd</option>
+            <option value="Even">Even</option><option value="Unclassified">Other / Unclassified</option>
+            <option value="Not charted">Not Charted</option>
+          </select>
+        </label>
+        <label style={{fontSize:12,fontWeight:800,display:"grid",gap:6}}>
+          Situation
+          <select style={scoutSelectStyle} value={situationFilter} onChange={(e)=>setSituationFilter(e.target.value)}>
+            <option value="all">All Downs / Distances</option>
+            {["1st Down","2nd & Short (1-3)","2nd & Medium (4-6)","2nd & Long (7+)","3rd & Short (1-3)","3rd & Medium (4-6)","3rd & Long (7+)","4th Down"].map((label)=><option key={label} value={label}>{label}</option>)}
+          </select>
+        </label>
+        <label style={{fontSize:12,fontWeight:800,display:"grid",gap:6}}>
+          Minimum Sample
+          <select style={scoutSelectStyle} value={minSample} onChange={(e)=>setMinSample(Number(e.target.value))}>
+            {[5,8,10,15,20].map((count)=><option key={count} value={count}>{count} snaps</option>)}
+          </select>
+        </label>
+      </div>
+      <div style={{display:"flex",gap:8,marginTop:14,flexWrap:"wrap",alignItems:"center"}}>
+        <button type="button" onClick={()=>{setFormationFilter("all");setFrontFilter("all");setSituationFilter("all");}} style={{background:"#334155",color:"white",border:"1px solid #475569",borderRadius:9,padding:"9px 14px",cursor:"pointer",fontWeight:800}}>Clear Filters</button>
+        <button type="button" onClick={downloadScoutCSV} disabled={total===0} style={{background:total===0?"#475569":"#dc2626",color:"white",border:"none",borderRadius:9,padding:"9px 14px",cursor:total===0?"not-allowed":"pointer",fontWeight:800}}>Download CSV</button>
+      </div>
+    </section>
+
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(155px,1fr))",gap:10}}>
+      {[
+        ["Charted Snaps",String(total)],
+        ["Run / Pass / RPO",`${runs} / ${passes} / ${rpos}`],
+        ["Run %",`${scoutPct(runs,total)}%`],
+        ["Pass %",`${scoutPct(passes,total)}%`],
+        ["Avg Yards",avg],
+        ["Success Rate",`${success}%`],
+        ["Fronts Classified",`${classifiedFronts}/${total}`],
+      ].map(([label,value])=><div key={label} style={scoutCardStyle}>
+        <div style={{fontSize:11,fontWeight:800,color:"#64748b"}}>{label}</div>
+        <div style={{fontSize:23,fontWeight:950,color:"#0f172a",marginTop:4}}>{value}</div>
+      </div>)}
+    </div>
+
+    {(total < minSample || (total>0 && chartedFronts<total)) && <section style={{...scoutCardStyle,borderColor:"#fde68a",background:"#fffbeb"}}>
+      <strong style={{color:"#92400e"}}>Data quality:</strong>{" "}
+      {total < minSample ? `Only ${total} snaps match your filters; treat these results as preliminary. ` : ""}
+      {total>0 && chartedFronts<total ? `${total-chartedFronts} of ${total} matching plays do not have a defensive front recorded. Add it in Game Center → Offense to complete the odd/even breakdown.` : ""}
+    </section>}
+
+    <section style={scoutCardStyle}>
+      <h3 style={{fontSize:16,margin:"0 0 9px"}}>Coaching Insights</h3>
+      <div style={{display:"grid",gap:8}}>
+        {insights.map((text,index)=><div key={index} style={{padding:"11px 13px",borderRadius:10,background:"#f8fafc",borderLeft:"3px solid #dc2626",fontSize:13,lineHeight:1.5,color:"#0f172a"}}>{text}</div>)}
+      </div>
+      <p style={{fontSize:11,color:"#64748b",margin:"10px 0 0"}}>Insights highlight patterns for coaches to investigate; they are not AI-generated play-call recommendations. Percentages use only matching, non-penalty offensive snaps and exclude punts/2-point attempts.</p>
+    </section>
+
+    <ScoutDataTable title="Formation Usage & Efficiency" groups={formationRows} minSample={minSample} heading="Formation" />
+    <ScoutDataTable title="Down & Distance Tendencies" groups={situationRows} minSample={minSample} heading="Situation" />
+    <ScoutDataTable title="Odd / Even Front Results" groups={frontRows} minSample={minSample} heading="Front Type" />
+    <ScoutDataTable title="Specific Defensive Fronts" groups={frontDetailRows} minSample={minSample} heading="Front" />
+    <ScoutDataTable title="Formation vs. Odd / Even Fronts" groups={formationFrontRows} minSample={minSample} heading="Formation / Front" />
+    <ScoutDataTable title="Play-Call Tendencies" groups={playRows} minSample={minSample} heading="Play" showTopPlay={false}/>
+    <ScoutDataTable title="Formation + Play Usage" groups={formationPlayRows} minSample={minSample} heading="Formation / Play" showTopPlay={false}/>
+    <ScoutDataTable title="Motion Tendencies" groups={motionRows} minSample={minSample} heading="Motion" />
+  </div>;
+}
+
 
 function parseDownDistance(value: string) {
   const numbers = value.match(/\d+/g)?.map(Number) ?? [];
