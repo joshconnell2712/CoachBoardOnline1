@@ -2174,45 +2174,6 @@ function SmallButton({
 
 // Whiteboard-only print/export utilities. These operate on a DOM copy, not on
 // React state or stored formations, so exporting never changes the live board.
-type CoachBoardFieldExport = {
-  field: HTMLDivElement;
-  width: number;
-  height: number;
-};
-
-function makeCoachBoardFieldExport(source: HTMLDivElement): CoachBoardFieldExport {
-  const bounds = source.getBoundingClientRect();
-  const width = Math.max(1, Math.round(bounds.width));
-  const height = Math.max(1, Math.round(bounds.height));
-  const field = source.cloneNode(true) as HTMLDivElement;
-  const sourceStyle = window.getComputedStyle(source);
-
-  // Fullscreen, selected-tool hints, and in-field game-plan controls should not
-  // show up on a printed play diagram.
-  field.querySelectorAll('[data-coachboard-export-exclude="true"]').forEach((node) => node.remove());
-
-  field.style.position = "relative";
-  field.style.width = `${width}px`;
-  field.style.height = `${height}px`;
-  field.style.minWidth = `${width}px`;
-  field.style.minHeight = `${height}px`;
-  field.style.maxWidth = "none";
-  field.style.maxHeight = "none";
-  field.style.aspectRatio = "auto";
-  field.style.margin = "0";
-  field.style.borderRadius = "0";
-  field.style.boxShadow = "none";
-  field.style.overflow = "hidden";
-  field.style.transform = "none";
-  field.style.fontFamily = sourceStyle.fontFamily;
-  field.style.fontSize = sourceStyle.fontSize;
-  field.style.fontWeight = sourceStyle.fontWeight;
-  field.style.lineHeight = sourceStyle.lineHeight;
-  field.style.color = sourceStyle.color;
-
-  return { field, width, height };
-}
-
 // Downloads the whiteboard itself as a single-page, landscape Letter PDF.
 // No play-name box, notes panel, headings or editable form fields are added.
 // The original field proportions are preserved, with narrow print margins.
@@ -2467,7 +2428,7 @@ function drawCoachBoardPlayersInExportClone(
   field.appendChild(svg);
 }
 
-async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
+async function captureCoachBoardFieldCanvas(source: HTMLDivElement): Promise<HTMLCanvasElement> {
   // The field background/yard lines/routes are captured as the browser draws
   // them. Only native <button> player icons are swapped for SVG in a throwaway
   // clone to avoid html2canvas's button text-layout bug.
@@ -2515,6 +2476,13 @@ async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Bl
   if (captured.width < 20 || captured.height < 20) {
     throw new Error("Whiteboard capture was empty. Retry after it finishes rendering.");
   }
+  return captured;
+}
+
+async function coachBoardFieldAsLandscapePdf(source: HTMLDivElement): Promise<Blob> {
+  // Both Print and Download PDF now use exactly the same high-fidelity field
+  // capture. This keeps player icons, text, routes and yard lines together.
+  const captured = await captureCoachBoardFieldCanvas(source);
   const jpeg = await new Promise<Blob | null>((resolve) => {
     captured.toBlob(resolve, "image/jpeg", 0.94);
   });
@@ -2832,54 +2800,86 @@ function CoachBoardWebApp() {
   const whiteboardPdfInProgressRef = useRef(false);
     // Export only the actual field (players, routes, labels, drawings and zones).
     // Neither operation changes saved plays, formations, or whiteboard state.
-    function printWhiteboard() {
+    async function printWhiteboard() {
       const source = fieldRef.current;
       if (!source) return;
 
-      // Open synchronously in the click handler so popup blockers do not prevent printing.
+      // Open immediately in the button's click handler so Chrome doesn't
+      // block the new window while the asynchronous capture completes.
       const printWindow = window.open("", "_blank", "width=1000,height=1100");
       if (!printWindow) {
         window.alert("Allow pop-ups for CoachBoard to print your whiteboard.");
         return;
       }
 
+      // Printing raw cloned HTML allowed Chrome to omit CSS backgrounds and
+      // put labels/yard lines in the wrong positions. Print a single image
+      // from the SAME verified capture used for Download PDF instead.
+      printWindow.document.open();
+      printWindow.document.write(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8" />
+<title>CoachBoard - Print Whiteboard</title>
+<style>
+  @page { size: letter portrait; margin: 0.25in; }
+  * { box-sizing: border-box; }
+  html, body { padding: 0; margin: 0; background: white; }
+  .sheet { width: 8in; height: 10.5in; margin: 0 auto;
+    display: flex; align-items: center; justify-content: center; }
+  #coachboard-print-image { display: block; max-width: 100%;
+    max-height: 100%; width: auto; height: auto; object-fit: contain; }
+  #coachboard-print-status { font: 14px Arial, sans-serif;
+    text-align: center; color: #333; margin: 8px; }
+  @media print {
+    html, body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    #coachboard-print-status { display: none; }
+  }
+</style></head><body>
+<div id="coachboard-print-status">Preparing your whiteboard for printing...</div>
+<div class="sheet"><img id="coachboard-print-image" alt="CoachBoard whiteboard" /></div>
+</body></html>`);
+      printWindow.document.close();
+
       try {
-        const { field, width, height } = makeCoachBoardFieldExport(source);
-        const scale = Math.min(768 / width, 1008 / height);
-        const scaledWidth = width * scale;
-        const scaledHeight = height * scale;
-        const body = field.outerHTML;
+        const captured = await captureCoachBoardFieldCanvas(source);
+        if (printWindow.closed) return;
 
-        printWindow.document.open();
-        printWindow.document.write(`<!doctype html>
-  <html lang="en"><head><meta charset="utf-8" />
-  <title>CoachBoard - Print Whiteboard</title>
-  <style>
-    @page { size: letter portrait; margin: 0.25in; }
-    html, body { margin: 0; padding: 0; background: white; }
-    #print-page { width: 8in; height: 10.5in; display: flex;
-      align-items: center; justify-content: center; overflow: hidden; }
-    #print-frame { width: ${scaledWidth}px; height: ${scaledHeight}px;
-      overflow: hidden; position: relative; flex: none; }
-    #print-frame > div { transform-origin: 0 0 !important;
-      transform: scale(${scale}) !important; }
-    @media screen { body { display: flex; justify-content: center; } }
-  </style></head><body><div id="print-page"><div id="print-frame">${body}</div></div></body></html>`);
-        printWindow.document.close();
+        const image = printWindow.document.getElementById(
+          "coachboard-print-image",
+        ) as HTMLImageElement | null;
+        const status = printWindow.document.getElementById(
+          "coachboard-print-status",
+        );
+        if (!image) throw new Error("Print image element could not be created.");
 
-        const openPrintDialog = () => {
-          printWindow.focus();
-          printWindow.print();
+        // A PNG embeds the complete green or black-and-white field, black
+        // lines, numbered yards, player labels, routes and drawings as pixels.
+        // This works even when Chrome disables 'Background graphics'.
+        const imageUrl = captured.toDataURL("image/png");
+        let printStarted = false;
+        const showPrintDialog = () => {
+          if (printStarted || printWindow.closed) return;
+          printStarted = true;
+          if (status) status.style.display = "none";
+          printWindow.setTimeout(() => {
+            if (printWindow.closed) return;
+            printWindow.focus();
+            printWindow.print();
+          }, 200);
         };
-        if (printWindow.document.readyState === "complete") {
-          window.setTimeout(openPrintDialog, 100);
-        } else {
-          printWindow.addEventListener("load", openPrintDialog, { once: true });
-        }
+        image.onload = showPrintDialog;
+        image.onerror = () => {
+          if (status) status.textContent =
+            "Unable to load the whiteboard image. Use Download PDF instead.";
+        };
+        image.src = imageUrl;
+        if (image.complete && image.naturalWidth > 0) showPrintDialog();
       } catch (error) {
         console.error("Unable to print the CoachBoard whiteboard:", error);
-        printWindow.close();
-        window.alert("Could not prepare the whiteboard for printing.");
+        if (!printWindow.closed) printWindow.close();
+        window.alert(
+          "Could not prepare the whiteboard for printing. " +
+          "Try Download PDF and print that file instead.",
+        );
       }
     }
 
