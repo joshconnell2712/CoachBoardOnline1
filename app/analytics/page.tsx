@@ -48,8 +48,8 @@ type XlsxLibraryLike = {
   utils: {
     sheet_to_json: (
       sheet: unknown,
-      options: { defval: string },
-    ) => SpreadsheetRow[];
+      options: { defval: string; header?: 1 },
+    ) => SpreadsheetRow[] | SpreadsheetCell[][];
   };
 };
 
@@ -225,6 +225,27 @@ type ChartPlay = {
   penalty: boolean;
   penaltyType: string;
   createdAt: string;
+  // Original Hudl row identity supports idempotent re-imports for each game.
+  hudlImportKey?: string;
+  hudlSourceFile?: string;
+  hudlSourceRow?: number;
+};
+
+type HudlMappingField =
+  | "play" | "formation" | "yards" | "down" | "distance" | "downDistance"
+  | "quarter" | "playType" | "defensiveFront" | "motion" | "tags"
+  | "rusher" | "passer" | "receiver" | "result" | "ballHash"
+  | "runDirection" | "odk" | "seriesStart" | "firstDown" | "playNumber";
+
+type HudlColumnMap = Record<HudlMappingField, string>;
+type HudlSourceRow = { rowNumber: number; values: SpreadsheetRow };
+type HudlParsedPlay = { rowNumber: number; importKey: string; play: Omit<ChartPlay, "id" | "gameId" | "playNumber" | "createdAt"> };
+type HudlPreview = {
+  accepted: HudlParsedPlay[];
+  skippedNonOffense: number;
+  skippedInvalid: number;
+  skippedAlreadyImported: number;
+  errors: string[];
 };
 
 type EntryState = {
@@ -309,6 +330,230 @@ const RUN_EXPLOSIVE = 10;
 const PASS_EXPLOSIVE = 25;
 
 const defaultGames: Game[] = [];
+
+// Hudl uses several CSV/Excel column variants. Every field is shown in the
+// mapping editor so a coach can correct unfamiliar exports before committing.
+const HUDL_MAPPING_FIELDS: {key: HudlMappingField; label: string; aliases: string[]; required?: boolean}[] = [
+  {key:"play",label:"Play Call",aliases:["OFF PLAY","OFF PLAY CALL","OFFENSIVE PLAY","OFFENSE PLAY","PLAY CALL","PLAY NAME","PLAY DESCRIPTION","PLAY"],required:true},
+  {key:"formation",label:"Offensive Formation",aliases:["OFF FORM","OFF FORMATION","OFFENSIVE FORMATION","FORMATION","O FORM","FORM","OFFENSIVE SET"]},
+  {key:"yards",label:"Gain / Yards",aliases:["GAIN","YARDS","YDS","YARDAGE","NET YARDS","YARDS GAINED","PLAY GAIN","GAIN/LOSS","GN/LS","G/N/L/S","GN LS","GAIN LOSS","GAIN/LS"],required:true},
+  {key:"down",label:"Down",aliases:["DN","DOWN","DOWN NUMBER"]},
+  {key:"distance",label:"Distance",aliases:["DIST","DISTANCE","TO GO","YARDS TO GO","YTG","TOGO"]},
+  {key:"downDistance",label:"Down & Distance",aliases:["D&D","DOWN & DISTANCE","DOWN AND DISTANCE","DN/DIST","DOWN DISTANCE","DOWN-DISTANCE"]},
+  {key:"quarter",label:"Quarter",aliases:["QTR","QUARTER","PERIOD","Q"]},
+  {key:"playType",label:"Run / Pass",aliases:["PLAY TYPE","TYPE","RUN/PASS","RUN PASS","R/P","PLAY CATEGORY","OFF PLAY TYPE"]},
+  {key:"defensiveFront",label:"Defensive Front",aliases:["DEF FRONT","DEFENSIVE FRONT","FRONT","D FRONT","DEF FORM","DEF FORMATION"]},
+  {key:"motion",label:"Motion",aliases:["MOTION","OFF MOTION","SHIFT","MOTION/SHIFT"]},
+  {key:"tags",label:"Tags / Concept",aliases:["TAGS","TAG","PLAY TAG","CONCEPT","PLAY CONCEPT"]},
+  {key:"rusher",label:"Rusher / Ball Carrier",aliases:["RUSHER","BALL CARRIER","RUNNER","RUSHER #","BALL CARRIER #","BC","CARRIER"]},
+  {key:"passer",label:"Passer",aliases:["PASSER","QB","THROWER","PASSER #"]},
+  {key:"receiver",label:"Receiver",aliases:["RECEIVER","TARGET","TARGETED","REC","RECEIVER #"]},
+  {key:"result",label:"Result",aliases:["RESULT","PLAY RESULT","OUTCOME","END RESULT"]},
+  {key:"ballHash",label:"Ball Hash",aliases:["HASH","BALL HASH","BALL LOCATION","HASH MARK","HASHMARK"]},
+  {key:"runDirection",label:"Run Direction",aliases:["PLAY DIR","PLAY DIRECTION","RUN DIRECTION","DIRECTION","DIR"]},
+  {key:"odk",label:"Offense / Defense / Kicking",aliases:["ODK","O/D/K","OFF DEF","UNIT","PHASE","SIDE OF BALL"]},
+  {key:"seriesStart",label:"Series Start",aliases:["SERIES START","START SERIES","FIRST PLAY OF SERIES"]},
+  {key:"firstDown",label:"First Down",aliases:["FIRST DOWN","1ST DOWN","1ST DOWN EARNED","FD"]},
+  {key:"playNumber",label:"Hudl Play #",aliases:["PLAY #","PLAY NUMBER","PLAY NO","CLIP #","CLIP","INDEX"]},
+];
+
+function emptyHudlColumnMap(): HudlColumnMap {
+  return Object.fromEntries(HUDL_MAPPING_FIELDS.map((field)=>[field.key,""])) as HudlColumnMap;
+}
+
+function normalizeHudlHeader(value:string) {
+  return value.toLowerCase().trim().replace(/[^a-z0-9]+/g,"");
+}
+
+function detectHudlColumnMap(headers:string[]):HudlColumnMap {
+  const map = emptyHudlColumnMap();
+  HUDL_MAPPING_FIELDS.forEach((field)=>{
+    map[field.key] = field.aliases.map((alias)=>headers.find((header)=>
+      normalizeHudlHeader(header)===normalizeHudlHeader(alias) &&
+      (field.key!=="play" || !/^play\s*(?:#|№|number|no\b|num\b)/i.test(header))
+    )).find(Boolean) ?? "";
+  });
+  return map;
+}
+
+// RFC 4180 style CSV (quoted commas, escaped quotes, and multiline cells).
+function parseHudlCsv(source:string):SpreadsheetCell[][] {
+  const result:string[][]=[];
+  let row:string[]=[];
+  let cell="";
+  let quoted=false;
+  const text=source.replace(/^\uFEFF/,"");
+  for(let i=0;i<text.length;i++) {
+    const ch=text[i];
+    if(ch==='"') {
+      if(quoted && text[i+1]==='"') {cell+='"';i++;}
+      else quoted=!quoted;
+    } else if(ch===',' && !quoted) {
+      row.push(cell);cell="";
+    } else if((ch==='\r'||ch==='\n') && !quoted) {
+      if(ch==='\r'&&text[i+1]==='\n')i++;
+      row.push(cell);
+      if(row.some((value)=>value.trim()))result.push(row);
+      row=[];cell="";
+    } else cell+=ch;
+  }
+  if(quoted)throw new Error("The CSV has an unclosed quoted cell.");
+  row.push(cell);
+  if(row.some((value)=>value.trim()))result.push(row);
+  return result;
+}
+
+function extractHudlSheet(rawRows:SpreadsheetCell[][]):{headers:string[];rows:HudlSourceRow[]} {
+  if(!rawRows.length)throw new Error("The file is empty.");
+  let headerIndex=0, bestScore=-1;
+  // Hudl exports occasionally include a title row ahead of the real headers.
+  rawRows.slice(0,16).forEach((row,index)=>{
+    const headers=row.map((value)=>String(value??"").trim());
+    const map=detectHudlColumnMap(headers);
+    const score=Object.values(map).filter(Boolean).length + (map.play?3:0)+(map.yards?3:0)+(map.downDistance || (map.down && map.distance)?2:0);
+    if(score>bestScore){bestScore=score;headerIndex=index;}
+  });
+  if(bestScore<3)throw new Error("Hudl columns were not recognized. Export a play-by-play CSV/Excel file with headers such as PLAY, GAIN, DN and DIST.");
+  const names=rawRows[headerIndex].map((value,index)=>String(value??"").trim()||`Column ${index+1}`);
+  const used=new Set<string>();
+  const headers=names.map((name,index)=>{
+    let label=name;
+    if(used.has(label))label=`${label} (${index+1})`;
+    used.add(label);
+    return label;
+  });
+  const rows=rawRows.slice(headerIndex+1).map((raw,index)=>({
+    rowNumber:headerIndex+index+2,
+    values:Object.fromEntries(headers.map((header,i)=>[header,raw[i]??""])) as SpreadsheetRow,
+  })).filter((row)=>Object.values(row.values).some((value)=>String(value??"").trim()));
+  return {headers,rows};
+}
+
+function hudlText(row:HudlSourceRow,map:HudlColumnMap,key:HudlMappingField) {
+  const column=map[key];
+  return column ? String(row.values[column]??"").trim() : "";
+}
+
+function parseHudlFlag(value:string) {
+  return /^(?:yes|y|true|1|x|fd|first down|touchdown|td)$/i.test(value.trim());
+}
+
+function parseHudlDownDistance(row:HudlSourceRow,map:HudlColumnMap) {
+  const dd=hudlText(row,map,"downDistance").replace(/\s+/g," ");
+  const match=dd.match(/(?:^|\s)([1-4])\s*(?:st|nd|rd|th)?\s*(?:&|and|\/|-)\s*(goal|\d+)/i);
+  const downText=hudlText(row,map,"down");
+  const distanceText=hudlText(row,map,"distance");
+  const down=Number(match?.[1] || downText.match(/[1-4]/)?.[0] || 0);
+  const distanceMatch=(match?.[2] || distanceText).match(/\d+/)?.[0];
+  const isGoal=/goal/i.test(match?.[2] || distanceText);
+  const distance=distanceMatch ? Number(distanceMatch) : NaN;
+  return {down,distance,isGoal};
+}
+
+function importKeyForHudlRow(row:HudlSourceRow) {
+  const value=JSON.stringify(Object.values(row.values).map((item)=>String(item??"").trim()))+`|row:${row.rowNumber}`;
+  let a=2166136261,b=5381;
+  for(let i=0;i<value.length;i++){
+    a=Math.imul(a^value.charCodeAt(i),16777619)>>>0;
+    b=(Math.imul(b,33)^value.charCodeAt(i))>>>0;
+  }
+  return `hudl-v1-${a.toString(16)}-${b.toString(16)}-${value.length}`;
+}
+
+// Named labels are snapshots. Only bare jersey-number references can be
+// resolved, and only against the roster of the game being loaded/imported.
+function resolveHistoricalPlayerLabel(value:string,gameSeasonRoster:Player[]) {
+  const clean=String(value??"").trim();
+  if(!clean) return "";
+  if(!/^#?\d{1,3}$/.test(clean))return clean;
+  const number=clean.replace(/^#/,"");
+  const player=gameSeasonRoster.find((entry)=>entry.jersey.trim().replace(/^#/,"")===number);
+  return player ? playerLabel(player) : clean;
+}
+
+function mergeNamedSetup<T extends {id:string;name:string}>(current:T[],names:string[]):T[] {
+  const next=[...current];
+  const known=new Set(next.map((row)=>row.name.trim().toLowerCase()));
+  names.forEach((name)=>{
+    const clean=name.trim();
+    if(!clean||known.has(clean.toLowerCase()))return;
+    known.add(clean.toLowerCase());
+    next.push({id:createId(),name:clean} as T);
+  });
+  return next.sort((a,b)=>a.name.localeCompare(b.name));
+}
+
+function previewHudlGameImport(
+  rows:HudlSourceRow[],map:HudlColumnMap,gameId:string,seasonRoster:Player[],existing:ChartPlay[],
+):HudlPreview {
+  const preview:HudlPreview={accepted:[],skippedNonOffense:0,skippedInvalid:0,skippedAlreadyImported:0,errors:[]};
+  if(!rows.length || !gameId)return preview;
+  if(!map.play || !map.yards || !(map.downDistance || (map.down && map.distance))){
+    preview.errors.push("Map Play, Yards/Gain, and either D & Dist or both Down and Distance before importing.");
+    preview.skippedInvalid=rows.length;
+    return preview;
+  }
+  const previousKeys=new Set(existing.filter((play)=>play.gameId===gameId).map((play)=>play.hudlImportKey).filter(Boolean));
+  rows.forEach((row)=>{
+    const odk=hudlText(row,map,"odk").trim().toUpperCase();
+    if(odk && (/^(D|DEF|DEFENSE|K|KO|KICK|SPECIAL|SPECIAL TEAMS|ST)$/i.test(odk) || odk.startsWith("DEF "))) {
+      preview.skippedNonOffense++;
+      return;
+    }
+    const playName=hudlText(row,map,"play");
+    const rawYards=hudlText(row,map,"yards");
+    const yardText=rawYards.replace(/,/g,"");
+    const yards=yardText && /^[+-]?\d+(?:\.\d+)?$/.test(yardText) ? Number(yardText) : NaN;
+    const {down,distance}=parseHudlDownDistance(row,map);
+    const sourceType=hudlText(row,map,"playType").toUpperCase();
+    const resultText=hudlText(row,map,"result").toUpperCase();
+    if(/^(PUNT|FIELD GOAL|FG|PAT|KICKOFF|KICK RETURN|PUNT RETURN|EXTRA POINT)$/i.test(sourceType) || /^(PUNT|KICKOFF|FIELD GOAL|PAT)\b/i.test(playName)){
+      preview.skippedNonOffense++;
+      return;
+    }
+    if(!playName || !Number.isFinite(yards) || ![1,2,3,4].includes(down) || !Number.isFinite(distance) || distance<0) {
+      preview.skippedInvalid++;
+      if(preview.errors.length<12) preview.errors.push(`Row ${row.rowNumber}: needs a play name, numeric gain, and valid down/distance.`);
+      return;
+    }
+    const importKey=importKeyForHudlRow(row);
+    if(previousKeys.has(importKey)) {preview.skippedAlreadyImported++;return;}
+    const passerRaw=hudlText(row,map,"passer");
+    const receiverRaw=hudlText(row,map,"receiver");
+    const rusherRaw=hudlText(row,map,"rusher");
+    const isPass=/PASS|THROW|SCREEN|RPO PASS/.test(sourceType) || /^(P|PA)$/.test(sourceType) || (!!(passerRaw || receiverRaw) && !/RUN|RUSH/.test(sourceType)) || (!sourceType && /PASS|SCREEN|VERT|SLANT|MESH/i.test(playName));
+    const isRpo=/\bRPO\b/i.test(sourceType);
+    const isScreen=/\bSCREEN\b/i.test(sourceType);
+    const playType:PlayType=isRpo?"RPO":isScreen?"Screen":isPass?"Pass":"Run";
+    const isTouchdown=/\bTD\b|TOUCHDOWN/.test(resultText);
+    const isInterception=/\bINT\b|INTERCEPTION/.test(resultText);
+    const isFumble=/\bFUM\b|FUMBLE/.test(resultText);
+    const isPenalty=/PENALTY|\bPEN\b/.test(resultText);
+    const hasFirstDown=parseHudlFlag(hudlText(row,map,"firstDown")) || /\bFD\b|FIRST DOWN|1ST DOWN/.test(resultText);
+    const hashRaw=hudlText(row,map,"ballHash").toLowerCase();
+    const dirRaw=hudlText(row,map,"runDirection").toLowerCase();
+    const matchHash:HashLocation=hashRaw.startsWith("l")?"Left":hashRaw.startsWith("r")?"Right":hashRaw.startsWith("m")||hashRaw.includes("center")?"Middle":"";
+    const matchDirection:RunDirection=dirRaw.startsWith("l")?"Left":dirRaw.startsWith("r")?"Right":dirRaw.startsWith("m")||dirRaw.startsWith("c")?"Middle":"";
+    const tags=hudlText(row,map,"tags").split(/[,;|]/g).map((item)=>item.trim()).filter(Boolean);
+    const play:HudlParsedPlay["play"]={
+      quarter:hudlText(row,map,"quarter") || "1",
+      down,distance,formation:hudlText(row,map,"formation") || "Unspecified",
+      defensiveFront:hudlText(row,map,"defensiveFront"),
+      motion:hudlText(row,map,"motion"),
+      play:playName,tags,playType,yards,
+      rusher:resolveHistoricalPlayerLabel(rusherRaw,seasonRoster),
+      passer:resolveHistoricalPlayerLabel(passerRaw,seasonRoster),
+      receiver:resolveHistoricalPlayerLabel(receiverRaw,seasonRoster),
+      ballHash:matchHash,runDirection:matchDirection,result:resultText,
+      touchdown:isTouchdown,firstDown:!isTouchdown&&(hasFirstDown || (!isPenalty&&distance>0&&yards>=distance)),
+      seriesStart:parseHudlFlag(hudlText(row,map,"seriesStart")),
+      turnover:isInterception||isFumble,penalty:isPenalty,
+      penaltyType:isPenalty?"Penalty":"",
+    };
+    preview.accepted.push({rowNumber:row.rowNumber,importKey,play});
+  });
+  return preview;
+}
 
 export default function AnalyticsPage() {
   const [activeSection, setActiveSection] = useState<Section>("command");
@@ -396,6 +641,17 @@ export default function AnalyticsPage() {
   const [rosterImportExcludedCount, setRosterImportExcludedCount] = useState(0);
   const [rosterImportFileName, setRosterImportFileName] = useState("");
   const [rosterImportLoading, setRosterImportLoading] = useState(false);
+
+  // Hudl offline-game import. Parsing and previewing are read-only: nothing is
+  // written to the shared Supabase state until the coach confirms the import.
+  const [hudlImportOpen, setHudlImportOpen] = useState(false);
+  const [hudlImportLoading, setHudlImportLoading] = useState(false);
+  const [hudlFileName, setHudlFileName] = useState("");
+  const [hudlTargetGameId, setHudlTargetGameId] = useState("");
+  const [hudlSourceRows, setHudlSourceRows] = useState<HudlSourceRow[]>([]);
+  const [hudlHeaders, setHudlHeaders] = useState<string[]>([]);
+  const [hudlColumnMap, setHudlColumnMap] = useState<HudlColumnMap>(emptyHudlColumnMap());
+  const [hudlShowMapping, setHudlShowMapping] = useState(false);
 
   const [formationSetup, setFormationSetup] = useState("");
   const [motionSetup, setMotionSetup] = useState("");
@@ -799,6 +1055,12 @@ export default function AnalyticsPage() {
     }));
 
     const savedChartPlays = (saved.chartPlays ?? []).map((play) => {
+      // Historical labels are snapshots. A new season's jersey holder must never
+      // rewrite an old game, even after loading shared analytics from Supabase.
+      const playGame = normalizedGames.find((game) => game.id === play.gameId);
+      const playSeasonRoster = normalizedPlayers.filter(
+        (player) => player.seasonId === playGame?.seasonId,
+      );
       const normalizedTouchdown =
         play.touchdown === true ||
         (play.result ?? "").toUpperCase().includes("TD");
@@ -808,9 +1070,9 @@ export default function AnalyticsPage() {
         motion: play.motion ?? "",
         defensiveFront: typeof play.defensiveFront === "string" ? play.defensiveFront : "",
         tags: Array.isArray(play.tags) ? play.tags : [],
-        rusher: resolvePlayerInput(play.rusher, normalizedPlayers),
-        passer: resolvePlayerInput(play.passer, normalizedPlayers),
-        receiver: resolvePlayerInput(play.receiver, normalizedPlayers),
+        rusher: resolveHistoricalPlayerLabel(play.rusher ?? "", playSeasonRoster),
+        passer: resolveHistoricalPlayerLabel(play.passer ?? "", playSeasonRoster),
+        receiver: resolveHistoricalPlayerLabel(play.receiver ?? "", playSeasonRoster),
         penaltyType: play.penaltyType ?? "",
         seriesStart: play.seriesStart ?? false,
         touchdown: normalizedTouchdown,
@@ -880,6 +1142,32 @@ export default function AnalyticsPage() {
   );
 
   useEffect(() => {
+    if (!analyticsLoaded || !players.length || !games.length) return;
+    const rosterBySeason = new Map<string, Player[]>();
+    players.forEach((player) => {
+      if (!player.seasonId) return;
+      const group = rosterBySeason.get(player.seasonId) ?? [];
+      group.push(player);
+      rosterBySeason.set(player.seasonId, group);
+    });
+    const seasonByGame = new Map<string, string>(games.map((game: Game): [string, string] => [game.id, game.seasonId ?? ""]));
+    setChartPlays((current) => {
+      let changed = false;
+      const next = current.map((play) => {
+        const roster = rosterBySeason.get(seasonByGame.get(play.gameId) ?? "") ?? [];
+        if (!roster.length) return play;
+        const rusher = resolveHistoricalPlayerLabel(play.rusher, roster);
+        const passer = resolveHistoricalPlayerLabel(play.passer, roster);
+        const receiver = resolveHistoricalPlayerLabel(play.receiver, roster);
+        if (rusher === play.rusher && passer === play.passer && receiver === play.receiver) return play;
+        changed = true;
+        return {...play, rusher, passer, receiver};
+      });
+      return changed ? next : current;
+    });
+  }, [players, games, analyticsLoaded]);
+
+  useEffect(() => {
     if (!selectedSeasonId) return;
     if (seasonGames.some((game) => game.id === selectedGameId)) return;
     setSelectedGameId(seasonGames[0]?.id ?? "");
@@ -889,6 +1177,24 @@ export default function AnalyticsPage() {
   const selectedGame =
     games.find((game) => game.id === selectedGameId) ??
     seasonGames[0];
+
+  const hudlImportTargetGame = seasonGames.find((game) => game.id === hudlTargetGameId)
+    ?? seasonGames.find((game) => game.id === selectedGameId);
+  const hudlImportTargetSeasonId = hudlImportTargetGame?.seasonId ?? selectedSeasonId;
+  const hudlTargetRoster = useMemo(
+    () => players.filter((player) => player.seasonId === hudlImportTargetSeasonId),
+    [players, hudlImportTargetSeasonId],
+  );
+  const hudlImportPreview = useMemo(
+    () => previewHudlGameImport(
+      hudlSourceRows,
+      hudlColumnMap,
+      hudlImportTargetGame?.id ?? "",
+      hudlTargetRoster,
+      chartPlays,
+    ),
+    [hudlSourceRows, hudlColumnMap, hudlImportTargetGame?.id, hudlTargetRoster, chartPlays],
+  );
 
   const currentGamePlays = useMemo(
     () =>
@@ -2518,6 +2824,120 @@ export default function AnalyticsPage() {
     setMessage("Game added.");
   }
 
+  async function handleHudlGameFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!hudlImportTargetGame?.id) {
+      setMessage("Select a game before importing Hudl play-by-play data.");
+      return;
+    }
+    setHudlImportLoading(true);
+    setHudlSourceRows([]);
+    setHudlFileName("");
+    setMessage("");
+    try {
+      const name = file.name.toLowerCase();
+      let rows: SpreadsheetCell[][] = [];
+      if (name.endsWith(".csv")) {
+        rows = parseHudlCsv(await file.text());
+      } else if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
+        const xlsx = await loadXlsxLibrary();
+        const workbook = xlsx.read(await file.arrayBuffer(), { type: "array" });
+        if (!workbook.SheetNames.length) throw new Error("The Excel workbook has no worksheets.");
+        rows = xlsx.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], {
+          header: 1,
+          defval: "",
+        }) as SpreadsheetCell[][];
+      } else {
+        throw new Error("Select a Hudl CSV, .xlsx, or .xls file.");
+      }
+      const parsed = extractHudlSheet(rows);
+      if (!parsed.rows.length) throw new Error("No play rows were detected in this file.");
+      setHudlHeaders(parsed.headers);
+      setHudlSourceRows(parsed.rows);
+      const detected = detectHudlColumnMap(parsed.headers);
+      setHudlColumnMap(detected);
+      setHudlFileName(file.name);
+      setHudlShowMapping(!detected.play || !detected.yards || !(detected.downDistance || (detected.down && detected.distance)));
+      setMessage(`Read ${parsed.rows.length} rows from ${file.name}. Review the preview and column mapping before importing.`);
+    } catch (error) {
+      setHudlHeaders([]);
+      setHudlSourceRows([]);
+      setHudlColumnMap(emptyHudlColumnMap());
+      setMessage(error instanceof Error ? error.message : "Unable to read the Hudl file.");
+    } finally {
+      setHudlImportLoading(false);
+    }
+  }
+
+  function commitHudlGameImport() {
+    if (!hudlImportTargetGame) {
+      setMessage("Choose a game to import into.");
+      return;
+    }
+    if (seasons.some((season: Season) => season.id === hudlImportTargetGame.seasonId && season.archived)) {
+      setMessage("Unarchive this season before adding imported plays.");
+      return;
+    }
+    const accepted = hudlImportPreview.accepted;
+    if (!accepted.length) {
+      setMessage("No new valid offensive plays to import. Check the column mapping and skipped-row details.");
+      return;
+    }
+    const targetId = hudlImportTargetGame.id;
+    const importedAt = new Date().toISOString();
+    // User-confirmed single batch: no existing plays are changed or deleted.
+    setChartPlays((current) => {
+      const existingKeys = new Set(
+        current.filter((play) => play.gameId === targetId).map((play) => play.hudlImportKey).filter(Boolean),
+      );
+      const nextPlays = accepted.filter((candidate) => !existingKeys.has(candidate.importKey));
+      const prior = current.filter((play) => play.gameId === targetId);
+      let nextNumber = Math.max(0, ...prior.map((play) => play.playNumber));
+      const newPlays: ChartPlay[] = nextPlays.map(({play, importKey, rowNumber}: HudlParsedPlay) => ({
+        ...play,
+        id: createId(),
+        gameId: targetId,
+        playNumber: ++nextNumber,
+        createdAt: importedAt,
+        hudlImportKey: importKey,
+        hudlSourceFile: hudlFileName,
+        hudlSourceRow: rowNumber,
+      }));
+      return [...current, ...newPlays];
+    });
+    // Enrich setup menus, preserving any previously named entries.
+    setFormations((current) => mergeNamedSetup(current, accepted.map((row) => row.play.formation)));
+    setMotions((current) => mergeNamedSetup(current, accepted.map((row) => row.play.motion)));
+    setTags((current) => mergeNamedSetup(current, accepted.flatMap((row) => row.play.tags)));
+    setPlays((current) => {
+      const byName = new Map<string, PlayCall>(current.map((item: PlayCall) => [item.name.toLowerCase(), item]));
+      accepted.forEach((row) => {
+        const key = row.play.play.trim().toLowerCase();
+        if (key && !byName.has(key)) byName.set(key, { id: createId(), name: row.play.play, type: row.play.playType });
+      });
+      return Array.from(byName.values()).sort((a,b) => a.name.localeCompare(b.name));
+    });
+    setSelectedSeasonId(hudlImportTargetGame.seasonId ?? selectedSeasonId);
+    setSelectedGameId(targetId);
+    setHudlSourceRows([]);
+    setHudlHeaders([]);
+    setHudlFileName("");
+    setHudlColumnMap(emptyHudlColumnMap());
+    setHudlImportOpen(false);
+    setReportScope("game");
+    setMessage(`Imported ${accepted.length} offensive snaps into Week ${hudlImportTargetGame.week} vs ${hudlImportTargetGame.opponent}. Existing plays were preserved and shared analytics will autosave.`);
+  }
+
+  function resetHudlImportPreview() {
+    setHudlSourceRows([]);
+    setHudlHeaders([]);
+    setHudlFileName("");
+    setHudlColumnMap(emptyHudlColumnMap());
+    setHudlShowMapping(false);
+  }
+
   function normalizeRosterHeader(value: string) {
     return value
       .trim()
@@ -2871,7 +3291,7 @@ export default function AnalyticsPage() {
         const worksheet = workbook.Sheets[firstSheetName];
         const sheetRows = xlsx.utils.sheet_to_json(worksheet, {
           defval: "",
-        });
+        }) as SpreadsheetRow[];
 
         importedRows = normalizeRosterRows(
           sheetRows,
@@ -3021,6 +3441,14 @@ export default function AnalyticsPage() {
 
     if (!selectedSeasonId) {
       setMessage("Create or select a season before adding players.");
+      return;
+    }
+
+    const newJersey = playerNumber.trim().replace(/^#/, "");
+    if (newJersey && players.some((player) =>
+      player.seasonId === selectedSeasonId && player.jersey.trim().replace(/^#/, "") === newJersey
+    )) {
+      setMessage(`Jersey #${newJersey} already belongs to a player on this season's roster. Another season can reuse the number.`);
       return;
     }
 
@@ -3730,6 +4158,94 @@ export default function AnalyticsPage() {
 
       {activeSection === "command" && gameCenterSection === "offense" && (
         <>
+          <section style={{...panelStyle, marginBottom: 14}}>
+            <div style={{...panelHeaderRowStyle, gap: 12, flexWrap: "wrap"}}>
+              <div>
+                <div style={smallRedStyle}>OFFLINE CHARTING / HISTORICAL DATA</div>
+                <h2 style={panelTitleStyle}>Import Hudl Game Film Data</h2>
+                <p style={{...mutedTextStyle, margin: "6px 0 0"}}>Upload a Hudl CSV or Excel play-by-play export into a selected game. Review the rows before committing; existing plays are never replaced.</p>
+              </div>
+              <button type="button" style={smallActionButtonStyle} onClick={() => {
+                if (!hudlImportOpen) setHudlTargetGameId(selectedGameId);
+                setHudlImportOpen((open: boolean) => !open);
+              }}>
+                {hudlImportOpen ? "Close Import" : "Upload Hudl CSV / Excel"}
+              </button>
+            </div>
+            {hudlImportOpen && (
+              <div style={{display:"grid",gap:12,marginTop:12,padding:14,borderRadius:12,background:"#f8fafc",border:"1px solid #dbe2ea"}}>
+                <label style={{display:"grid",gap:5,fontWeight:800,fontSize:13}}>
+                  Game to Import Into
+                  <select style={inputStyle} value={hudlImportTargetGame?.id ?? ""} onChange={(event)=>{
+                    setHudlTargetGameId(event.target.value);
+                  }}>
+                    {seasonGames.map((game)=><option key={game.id} value={game.id}>Week {game.week} vs {game.opponent} ({selectedSeason?.name ?? "Season"})</option>)}
+                  </select>
+                </label>
+                {!seasonGames.length && <p style={{color:"#b91c1c",margin:0}}>Create a game in the Games tab before importing.</p>}
+                <label style={{display:"grid",gap:5,fontWeight:800,fontSize:13}}>
+                  Hudl Play-by-Play Export (.csv, .xlsx, .xls)
+                  <input type="file" accept=".csv,.xlsx,.xls,text/csv" onChange={handleHudlGameFile} disabled={hudlImportLoading || !seasonGames.length} style={inputStyle}/>
+                </label>
+                {hudlImportLoading && <p style={mutedTextStyle}>Reading Hudl file...</p>}
+                {hudlHeaders.length>0 && (
+                  <>
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
+                      <strong style={{fontSize:13}}>{hudlFileName} · {hudlSourceRows.length} source rows</strong>
+                      <button type="button" style={smallActionButtonStyle} onClick={()=>setHudlShowMapping((open: boolean)=>!open)}>
+                        {hudlShowMapping ? "Hide Column Mapping" : "Review / Change Column Mapping"}
+                      </button>
+                    </div>
+                    {hudlShowMapping && (
+                      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10}}>
+                        {HUDL_MAPPING_FIELDS.map((field)=>(
+                          <label key={field.key} style={{display:"grid",gap:5,fontSize:12,fontWeight:800}}>
+                            {field.label}{field.required ? " *" : ""}
+                            <select style={inputStyle} value={hudlColumnMap[field.key]} onChange={(event)=>setHudlColumnMap((current)=>({...current,[field.key]:event.target.value}))}>
+                              <option value="">— Not in file —</option>
+                              {hudlHeaders.map((header: string)=><option key={header} value={header}>{header}</option>)}
+                            </select>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{fontSize:12,color:"#334155",lineHeight:1.7}}>
+                      <strong>Preview:</strong> {hudlImportPreview.accepted.length} new offensive snaps ready · {hudlImportPreview.skippedAlreadyImported} already imported · {hudlImportPreview.skippedNonOffense} defense/special-teams rows excluded · {hudlImportPreview.skippedInvalid} rows need attention.
+                    </div>
+                    {hudlImportPreview.errors.length>0 && (
+                      <div style={{padding:10,background:"#fff7ed",border:"1px solid #fed7aa",borderRadius:8,fontSize:12,color:"#9a3412"}}>
+                        {hudlImportPreview.errors.slice(0,6).map((err: string,index: number)=><div key={index}>{err}</div>)}
+                      </div>
+                    )}
+                    {hudlImportPreview.accepted.length>0 && (
+                      <div style={{...tableWrapStyle,maxHeight:280,overflow:"auto"}}>
+                        <table style={modernTableStyle}>
+                          <thead><tr><th style={modernThStyle}>File Row</th><th style={modernThStyle}>D & Dist</th><th style={modernThStyle}>Formation</th><th style={modernThStyle}>Play</th><th style={modernThStyle}>Front</th><th style={modernThStyle}>Type</th><th style={modernThStyle}>Yds</th><th style={modernThStyle}>Ball Carrier</th></tr></thead>
+                          <tbody>{hudlImportPreview.accepted.slice(0,15).map((row)=><tr key={row.importKey}>
+                            <td style={modernTdStyle}>{row.rowNumber}</td>
+                            <td style={modernTdStyle}>{row.play.down} & {row.play.distance}</td>
+                            <td style={modernTdStyle}>{row.play.formation}</td>
+                            <td style={modernTdStyle}>{row.play.play}</td>
+                            <td style={modernTdStyle}>{row.play.defensiveFront || "—"}</td>
+                            <td style={modernTdStyle}>{row.play.playType}</td>
+                            <td style={modernTdStyle}>{row.play.yards}</td>
+                            <td style={modernTdStyle}>{row.play.rusher || row.play.passer || "—"}</td>
+                          </tr>)}</tbody>
+                        </table>
+                      </div>
+                    )}
+                    <p style={{...mutedTextStyle,margin:0,fontSize:12}}>Required columns: play, gain/yards, and down + distance (or a combined D&amp;D column). Missing defensive-front data stays blank; it is never guessed. Re-uploading the same file into the same game skips previously imported rows. Historical players are matched against that game&apos;s season roster only.</p>
+                    <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+                      <button type="button" style={primaryButtonStyle} disabled={!hudlImportPreview.accepted.length || !analyticsLoaded || !hudlImportTargetGame} onClick={commitHudlGameImport}>
+                        Import {hudlImportPreview.accepted.length} Plays Into Game
+                      </button>
+                      <button type="button" style={smallActionButtonStyle} onClick={resetHudlImportPreview}>Clear Preview</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </section>
           <section className="analytics-metric-grid" style={topMetricGridStyle}>
             <Metric label="Total Yards" value={stats.yards} />
             <Metric label="Rush" value={stats.rushYards} />
@@ -5893,6 +6409,9 @@ export default function AnalyticsPage() {
             <h2 style={panelTitleStyle}>
               {selectedSeason?.name ?? "Season"} Players
             </h2>
+            <p style={{...mutedTextStyle,fontSize:12,margin:"4px 0 12px"}}>
+              Rosters are independent for each season. Jersey numbers can be used again in a new season without changing the names saved in earlier games. Switch seasons above to view or edit a different roster.
+            </p>
 
             <div style={formFourStyle}>
               <input
@@ -5940,7 +6459,7 @@ export default function AnalyticsPage() {
                   fontSize: 16,
                 }}
               >
-                Upload Hudl / Excel Roster
+                Upload Hudl / Excel Roster (Selected Season Only)
               </h3>
               <p
                 style={{
