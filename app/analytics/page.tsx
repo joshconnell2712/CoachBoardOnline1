@@ -354,7 +354,7 @@ const HUDL_MAPPING_FIELDS: {key: HudlMappingField; label: string; aliases: strin
   {key:"odk",label:"Offense / Defense / Kicking",aliases:["ODK","O/D/K","OFF DEF","UNIT","PHASE","SIDE OF BALL"]},
   {key:"seriesStart",label:"Series Start",aliases:["SERIES START","START SERIES","FIRST PLAY OF SERIES"]},
   {key:"firstDown",label:"First Down",aliases:["FIRST DOWN","1ST DOWN","1ST DOWN EARNED","FD"]},
-  {key:"playNumber",label:"Hudl Play #",aliases:["PLAY #","PLAY NUMBER","PLAY NO","CLIP #","CLIP","INDEX"]},
+  {key:"playNumber",label:"Play #",aliases:["PLAY #","PLAY NUMBER","PLAY NO","CLIP #","CLIP","INDEX"]},
 ];
 
 function emptyHudlColumnMap(): HudlColumnMap {
@@ -413,7 +413,7 @@ function extractHudlSheet(rawRows:SpreadsheetCell[][]):{headers:string[];rows:Hu
     const score=Object.values(map).filter(Boolean).length + (map.play?3:0)+(map.yards?3:0)+(map.downDistance || (map.down && map.distance)?2:0);
     if(score>bestScore){bestScore=score;headerIndex=index;}
   });
-  if(bestScore<3)throw new Error("Hudl columns were not recognized. Export a play-by-play CSV/Excel file with headers such as PLAY, GAIN, DN and DIST.");
+  if(bestScore<3)throw new Error("The file columns were not recognized. Use a play-by-play CSV or Excel file with headers such as PLAY, GAIN, DN, and DIST, or adjust the column mapping.");
   const names=rawRows[headerIndex].map((value,index)=>String(value??"").trim()||`Column ${index+1}`);
   const used=new Set<string>();
   const headers=names.map((name,index)=>{
@@ -2829,7 +2829,7 @@ export default function AnalyticsPage() {
     event.target.value = "";
     if (!file) return;
     if (!hudlImportTargetGame?.id) {
-      setMessage("Select a game before importing Hudl play-by-play data.");
+      setMessage("Select a game before importing CSV or Excel play-by-play data.");
       return;
     }
     setHudlImportLoading(true);
@@ -2850,7 +2850,7 @@ export default function AnalyticsPage() {
           defval: "",
         }) as SpreadsheetCell[][];
       } else {
-        throw new Error("Select a Hudl CSV, .xlsx, or .xls file.");
+        throw new Error("Select a CSV, .xlsx, or .xls file.");
       }
       const parsed = extractHudlSheet(rows);
       if (!parsed.rows.length) throw new Error("No play rows were detected in this file.");
@@ -2865,7 +2865,7 @@ export default function AnalyticsPage() {
       setHudlHeaders([]);
       setHudlSourceRows([]);
       setHudlColumnMap(emptyHudlColumnMap());
-      setMessage(error instanceof Error ? error.message : "Unable to read the Hudl file.");
+      setMessage(error instanceof Error ? error.message : "Unable to read the CSV or Excel file.");
     } finally {
       setHudlImportLoading(false);
     }
@@ -3314,7 +3314,7 @@ export default function AnalyticsPage() {
 
       if (currentPlayers.length === 0) {
         throw new Error(
-          `No current players matched the ${selectedSeason.year} season. Hudl graduation years should normally be ${
+          `No current players matched the ${selectedSeason.year} season. Roster graduation years should normally be ${
             selectedSeason.year + 1
           }-${selectedSeason.year + 4}.`,
         );
@@ -4162,14 +4162,14 @@ export default function AnalyticsPage() {
             <div style={{...panelHeaderRowStyle, gap: 12, flexWrap: "wrap"}}>
               <div>
                 <div style={smallRedStyle}>OFFLINE CHARTING / HISTORICAL DATA</div>
-                <h2 style={panelTitleStyle}>Import Hudl Game Film Data</h2>
-                <p style={{...mutedTextStyle, margin: "6px 0 0"}}>Upload a Hudl CSV or Excel play-by-play export into a selected game. Review the rows before committing; existing plays are never replaced.</p>
+                <h2 style={panelTitleStyle}>Import CSV or Excel Game Data</h2>
+                <p style={{...mutedTextStyle, margin: "6px 0 0"}}>Upload a CSV or Excel play-by-play file into a selected game. Review the rows before importing; existing plays are never replaced.</p>
               </div>
               <button type="button" style={smallActionButtonStyle} onClick={() => {
                 if (!hudlImportOpen) setHudlTargetGameId(selectedGameId);
                 setHudlImportOpen((open: boolean) => !open);
               }}>
-                {hudlImportOpen ? "Close Import" : "Upload Hudl CSV / Excel"}
+                {hudlImportOpen ? "Close Import" : "CSV or Excel Upload"}
               </button>
             </div>
             {hudlImportOpen && (
@@ -4184,10 +4184,10 @@ export default function AnalyticsPage() {
                 </label>
                 {!seasonGames.length && <p style={{color:"#b91c1c",margin:0}}>Create a game in the Games tab before importing.</p>}
                 <label style={{display:"grid",gap:5,fontWeight:800,fontSize:13}}>
-                  Hudl Play-by-Play Export (.csv, .xlsx, .xls)
+                  CSV or Excel File (.csv, .xlsx, .xls)
                   <input type="file" accept=".csv,.xlsx,.xls,text/csv" onChange={handleHudlGameFile} disabled={hudlImportLoading || !seasonGames.length} style={inputStyle}/>
                 </label>
-                {hudlImportLoading && <p style={mutedTextStyle}>Reading Hudl file...</p>}
+                {hudlImportLoading && <p style={mutedTextStyle}>Reading CSV or Excel file...</p>}
                 {hudlHeaders.length>0 && (
                   <>
                     <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
@@ -4372,14 +4372,6 @@ export default function AnalyticsPage() {
                   list="formation-options"
                 />
                 <SheetInput
-                  label="Defensive Front"
-                  value={entry.defensiveFront}
-                  onChange={(value) => updateEntry("defensiveFront", value)}
-                  onKeyDown={handleEnterSave}
-                  list="offense-defensive-front-options"
-                  placeholder="3-4, 4-3, Odd, Even..."
-                />
-                <SheetInput
                   label="Motion"
                   value={entry.motion}
                   onChange={(value) => updateEntry("motion", value)}
@@ -4466,6 +4458,14 @@ export default function AnalyticsPage() {
                   onChange={(value) => updateEntry("result", value)}
                   onKeyDown={handleEnterSave}
                   placeholder=""
+                />
+                <SheetInput
+                  label="Defensive Front"
+                  value={entry.defensiveFront}
+                  onChange={(value) => updateEntry("defensiveFront", value)}
+                  onKeyDown={handleEnterSave}
+                  list="offense-defensive-front-options"
+                  placeholder="3-4, 4-3, Odd, Even..."
                 />
                 <SheetInput
                   label="Penalty"
@@ -4631,7 +4631,6 @@ export default function AnalyticsPage() {
                       <th style={modernThStyle}>#</th>
                       <th style={modernThStyle}>D & Dist</th>
                       <th style={modernThStyle}>Formation</th>
-                      <th style={modernThStyle}>Def. Front</th>
                       <th style={modernThStyle}>Motion</th>
                       <th style={modernThStyle}>Play</th>
                       <th style={modernThStyle}>Tags</th>
@@ -4642,6 +4641,7 @@ export default function AnalyticsPage() {
                       <th style={modernThStyle}>Series</th>
                       <th style={modernThStyle}>1st Down</th>
                       <th style={modernThStyle}>Result</th>
+                      <th style={modernThStyle}>Def. Front</th>
                       <th style={modernThStyle}>Penalty</th>
                       <th style={modernThStyle}>Grade</th>
                       <th style={modernThStyle}>Actions</th>
@@ -4686,18 +4686,6 @@ export default function AnalyticsPage() {
                                     "formation",
                                     event.target.value,
                                   )
-                                }
-                              />
-                            </td>
-
-                            <td style={modernTdStyle}>
-                              <input
-                                style={inlineEditInputStyle}
-                                list="offense-defensive-front-options"
-                                value={editPlayDraft.defensiveFront}
-                                placeholder="3-4 / 4-3 / Odd"
-                                onChange={(event) =>
-                                  updateEditPlayDraft("defensiveFront", event.target.value)
                                 }
                               />
                             </td>
@@ -4893,6 +4881,19 @@ export default function AnalyticsPage() {
 
                             <td style={modernTdStyle}>
                               <input
+                                style={inlineEditInputStyle}
+                                list="offense-defensive-front-options"
+                                value={editPlayDraft.defensiveFront}
+                                placeholder="3-4 / 4-3 / Odd"
+                                onChange={(event) =>
+                                  updateEditPlayDraft("defensiveFront", event.target.value)
+                                }
+                              />
+                            </td>
+
+
+                            <td style={modernTdStyle}>
+                              <input
                                 style={{ ...inlineEditInputStyle, minWidth: 120 }}
                                 value={editPlayDraft.penalty}
                                 onChange={(event) =>
@@ -4939,7 +4940,6 @@ export default function AnalyticsPage() {
                             {row.down} and {row.distance}
                           </td>
                           <td style={modernTdStyle}>{row.formation}</td>
-                          <td style={modernTdStyle}>{row.defensiveFront || "—"}</td>
                           <td style={modernTdStyle}>{row.motion}</td>
                           <td style={modernTdStyle}>{row.play}</td>
                           <td style={modernTdStyle}>
@@ -4980,6 +4980,7 @@ export default function AnalyticsPage() {
                                   ? "FUM"
                                   : row.result}
                           </td>
+                          <td style={modernTdStyle}>{row.defensiveFront || "—"}</td>
                           <td style={modernTdStyle}>{row.penaltyType}</td>
                           <td style={modernTdStyle}>
                             <span style={{ ...pillStyle, ...pillFor(grade) }}>
@@ -6459,7 +6460,7 @@ export default function AnalyticsPage() {
                   fontSize: 16,
                 }}
               >
-                Upload Hudl / Excel Roster (Selected Season Only)
+                Upload Excel Roster (Selected Season Only)
               </h3>
               <p
                 style={{
